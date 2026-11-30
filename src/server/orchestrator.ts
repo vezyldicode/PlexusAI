@@ -4,6 +4,7 @@ import type { Account, AgentResult, Project, Task } from '../shared/types.ts';
 import { listAccounts, releaseCooldowns } from './accounts.ts';
 import { mustSession, setControlSession, updateSession } from './chat.ts';
 import { getRequest, reopenRequest } from './requests.ts';
+import { finishRequestEvaluation, refreshRequests, verdict, verifyRequest } from './request-acceptance.ts';
 import { getDb, now } from './db.ts';
 import { bus } from './events.ts';
 import {
@@ -19,6 +20,7 @@ import { branchFiles, inferFollows, mergeHistory } from './follows.ts';
 import { running, runAttempt, writesCode, type AttemptOutcome } from './worker.ts';
 import { appConfig } from './config.ts';
 import { attachmentNote, copyTaskAttachments, validateTaskAttachments } from './attachments.ts';
+import { createPlannedTasks, finishLead, leadHolds, refreshLeads, resumeLead } from './request-lead.ts';
 
 const UNAVAILABLE = new Set(['limited', 'transient', 'needs_login', 'blocked', 'disabled']);
 const INDEPENDENT_KINDS = new Set(['review', 'evaluate']);
@@ -55,7 +57,7 @@ export function scanDocs(root: string): { files: string[]; chars: number } {
 const minGoalChars = () => appConfig().minGoalChars;
 const minDocChars = () => appConfig().minDocChars;
 
-export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccounts()): Account | null {
+export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccounts(), projectTasks?: Task[]): Account | null {
   const role = getRole(t.role);
   const nowIso = now();
   let cands = accounts.filter(a => a.enabled && !UNAVAILABLE.has(a.state) && (a.running ?? 0) < a.maxConcurrency
@@ -65,12 +67,17 @@ export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccou
   // role.providers is a preference order; unless the role says onlyListed, any account can take any role when needed.
   if (role.onlyListed && role.providers.length) cands = cands.filter(a => role.providers.includes(a.provider));
   const author = t.authorAccountId ? accounts.find(a => a.id === t.authorAccountId) : null;
-  if (INDEPENDENT_KINDS.has(t.kind) && author) {
-    const others = cands.filter(a => a.id !== author.id);
+  const authors = new Set([t.authorAccountId]);
+  if (t.kind === 'evaluate' && t.requestId) {
+    for (const task of projectTasks ?? listTasks(p.id))
+      if (task.requestId === t.requestId && task.kind !== 'evaluate') authors.add(task.authorAccountId ?? task.lastAccountId);
+  }
+  if (INDEPENDENT_KINDS.has(t.kind) && [...authors].some(Boolean)) {
+    const others = cands.filter(a => !authors.has(a.id));
     if (others.length) cands = others;
     else {
       // Another usable account exists but is busy/cooling down: wait for it a while before reviewing one's own work.
-      const otherExists = accounts.some(a => a.id !== author.id && a.enabled && !['needs_login', 'blocked', 'disabled'].includes(a.state));
+      const otherExists = accounts.some(a => !authors.has(a.id) && a.enabled && !['needs_login', 'blocked', 'disabled'].includes(a.state));
       const ageMin = (Date.now() - Date.parse(t.createdAt)) / 60_000;
       if (otherExists && ageMin < p.settings.independentReviewWaitMin) return null;
     }
@@ -231,14 +238,30 @@ export class Orchestrator {
   retryTask(id: string) {
     const t = getTask(id);
     if (!t) throw new Error('no such task');
+    if (t.role === 'lead' && t.requestId) resumeLead(t.requestId);
     setStatus(id, 'pending', { attempts: 0, error: null });
     void this.tick();
+  }
+
+  verifyRequest(id: string) {
+    const task = verifyRequest(id);
+    void this.tick();
+    return task;
+  }
+
+  acceptRequest(id: string) { return verdict(id, 'accepted'); }
+
+  rejectRequest(id: string, feedback: string) {
+    const r = verdict(id, 'rejected', feedback);
+    void this.tick();
+    return r;
   }
 
   /** A message for a task's agent: delivered with its next run (a blocked task is woken up by it). */
   sendMessage(id: string, text: string): Task {
     const t = getTask(id);
     if (!t) throw new Error('no such task');
+    if (t.role === 'lead' && t.requestId) resumeLead(t.requestId);
     const out = updateTask(t.id, { inbox: [...t.inbox, text.trim()] });
     if (t.status === 'blocked') { setStatus(t.id, 'pending', { error: null }); void this.tick(); }
     return out;
@@ -375,6 +398,7 @@ export class Orchestrator {
           }
           continue;
         }
+        if (!this.processing.get(p.id)) await refreshLeads(p);
         if (p.status === 'running') {
           await this.advance(p.id);
           this.schedule(mustProject(p.id));
@@ -418,9 +442,10 @@ export class Orchestrator {
   /** `adhocOnly`: the project pipeline is not running; only chat requests (adhoc tasks and their review / fix / conflict tasks) may start. */
   private schedule(p: Project, adhocOnly = false) {
     const all = listTasks(p.id);
+    if (!this.processing.get(p.id)) refreshRequests(p.id, all);
     const active = all.filter(t => t.status === 'running');
     let slots = p.settings.maxParallel - active.length;
-    const runnable = runnableTasks(p.id).filter(t => !adhocOnly || t.adhoc);
+    const runnable = runnableTasks(p.id).filter(t => (!adhocOnly || t.adhoc) && !leadHolds(t, all));
     if (slots <= 0 || !runnable.length) { if (!runnable.length || active.length) this.setWaiting(p.id, null); return; }
     let accounts = listAccounts();
     const byRole = new Map<string, number>();
@@ -437,7 +462,7 @@ export class Orchestrator {
         const clash = active.find(o => o.paths.length && writesCode(o) && !(o.worktree && o.worktree === t.worktree) && pathsOverlap(o.paths, t.paths));
         if (clash) continue;
       }
-      const a = pickAccount(p, t, accounts);
+      const a = pickAccount(p, t, accounts, all);
       if (a && t.pinnedAccountId && a.id !== t.pinnedAccountId && !this.pinNotified.has(t.id)) {
         this.pinNotified.add(t.id);
         postMessage(p.id, 'system', `${shortId(t)} is pinned to ${t.pinnedAccountId}, which cannot run now; ${a.label || a.id} continues it.`, { taskId: t.id, level: 'handoff' });
@@ -526,7 +551,7 @@ export class Orchestrator {
         updateTask(t.id, { status: 'failed', attempts, accountId: null, error: out.reason });
         appendMemory(p, 'known-issues.md', `- ${shortId(t)} "${t.title}" failed after ${attempts} attempts: ${out.reason}`);
         postMessage(p.id, 'system', `${shortId(t)} "${t.title}" failed after ${attempts} attempts: ${out.reason}`, { taskId: t.id, level: 'error' });
-        if (['ingest', 'architect', 'plan'].includes(t.kind)) {
+        if (!t.adhoc && ['ingest', 'architect', 'plan'].includes(t.kind)) {
           this.pause(p.id);
           postMessage(p.id, 'system', `The ${t.kind} step is required to continue. Check the logs, then retry the task or give instructions in the chat.`, { level: 'attention' });
         }
@@ -567,9 +592,15 @@ export class Orchestrator {
         break;
       case 'solo': await this.onSolo(p, getTask(t.id)!, r); break;
       case 'plan': {
+        if (t.role === 'lead' && t.requestId) { finishLead(p, t, r); await this.finishNonCode(p, t); break; }
         await this.finishNonCode(p, t);
         this.createPlannedTasks(p, t, r.tasks?.length ? r.tasks : [{ title: 'Implement the project', description: 'Implement the whole project as described in ARCHITECTURE.md and the brief.', role: 'implementer', depends_on: [], acceptance: [], paths: [], ac_ids: [] }]);
         updateProject(p.id, { phase: 'build' });
+        break;
+      }
+      case 'checkpoint': {
+        finishLead(p, t, r);
+        await this.finishNonCode(p, t);
         break;
       }
       case 'review': await this.onReview(p, t, r); break;
@@ -597,7 +628,7 @@ export class Orchestrator {
   private reportRequestDone(p: Project, t: Task) {
     let root = t;
     for (let guard = 0; root.parentId && guard < 20; guard++) root = getTask(root.parentId) ?? root;
-    if (!root.adhoc || root.kind === 'solo' || root.status !== 'done' || this.reportedRequests.has(root.id)) return;
+    if (!root.adhoc || root.kind === 'solo' || root.role === 'lead' || root.status !== 'done' || this.reportedRequests.has(root.id)) return;
     this.reportedRequests.add(root.id);
     const r = root.result;
     postMessage(p.id, 'agent', `${shortId(root)} "${root.title}" finished${r ? ` (${r.status}): ${r.summary || '(no summary given)'}` : '.'}`,
@@ -900,24 +931,7 @@ export class Orchestrator {
   }
 
   private createPlannedTasks(p: Project, plan: Task, items: NonNullable<AgentResult['tasks']>) {
-    const budget = p.settings.maxTasks - listTasks(p.id).length;
-    const keyToId = new Map<string, string>();
-    const created: Task[] = [];
-    for (const it of items.slice(0, Math.max(0, budget))) {
-      const role = it.role || 'implementer';
-      const t = createTask(p.id, {
-        title: it.title, description: it.description, role, kind: role === 'implementer' ? 'build' : 'custom',
-        acceptance: it.acceptance, acIds: it.ac_ids, priority: it.priority ?? 50, deps: [], paths: it.paths, originSessionId: plan.originSessionId,
-      });
-      if (it.key) keyToId.set(it.key, t.id);
-      keyToId.set(it.title, t.id);
-      created.push(t);
-    }
-    items.slice(0, created.length).forEach((it, i) => {
-      const deps = it.depends_on.map(k => keyToId.get(k)).filter((x): x is string => !!x && x !== created[i].id);
-      if (deps.length) updateTask(created[i].id, { deps }, true);
-    });
-    if (items.length > created.length) postMessage(p.id, 'system', `Task budget reached: ${items.length - created.length} planned task(s) were not created (maxTasks=${p.settings.maxTasks}).`);
+    const created = createPlannedTasks(p, plan, items);
     postMessage(p.id, 'system', `Plan ready: ${created.length} task(s).`, { taskId: plan.id });
   }
 
@@ -970,6 +984,12 @@ export class Orchestrator {
   }
 
   private async onEvaluate(p: Project, t: Task, r: AgentResult) {
+    if (t.requestId) {
+      finishRequestEvaluation(t, r, this.gapList);
+      const wt = getTask(t.id)?.worktree;
+      if (wt) await removeWorktree(p.path, wt).catch(() => {});
+      return;
+    }
     await this.finishNonCode(p, t);
     const ev = r.evaluation;
     this.applyEvaluation(p, ev);
@@ -1028,7 +1048,7 @@ export class Orchestrator {
         appendMemory(p, 'known-issues.md', `- ${shortId(t)} "${t.title}" was cancelled because a dependency failed`);
       }
     }
-    const active = listTasks(projectId).some(t => ACTIVE.includes(t.status));
+    const active = listTasks(projectId).some(t => !t.adhoc && ACTIVE.includes(t.status));
     if (active) return;
     // A pipeline task waits for the user: no phase moves on without it.
     if (listTasks(projectId).some(t => t.status === 'blocked' && !t.adhoc)) return;
@@ -1053,7 +1073,7 @@ export class Orchestrator {
       const last = pipeline.filter(t => t.kind === 'solo').at(-1);
       if (last?.status === 'failed') this.finish(p, 'The single-agent build failed (see known issues).', false, 'single agent failed');
       else evaluate();
-    } else if (p.phase === 'evaluate' && listTasks(projectId).filter(t => t.kind === 'evaluate').at(-1)?.status !== 'done') {
+    } else if (p.phase === 'evaluate' && pipeline.filter(t => t.kind === 'evaluate').at(-1)?.status !== 'done') {
       this.finish(p, 'The evaluation step could not be completed (see known issues).', false, 'evaluator failed');
     }
   }

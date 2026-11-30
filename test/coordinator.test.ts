@@ -11,8 +11,9 @@ const { applyActions, statusDigest, recordCoordinatorWork, parseCoordinatorOutpu
 const { createProject } = await import('../src/server/projects.ts');
 const { createTask, getTask, listTasks, setStatus, updateTask } = await import('../src/server/tasks.ts');
 const { createSession, getSession, updateSession } = await import('../src/server/chat.ts');
-const { createRequest, getRequest, listRequests, closeRequest } = await import('../src/server/requests.ts');
+const { createRequest, getRequest, listRequests, closeRequest, setCharter, setStage, addReview, listReviews } = await import('../src/server/requests.ts');
 const { orchestrator } = await import('../src/server/orchestrator.ts');
+const { refreshRequests } = await import('../src/server/request-acceptance.ts');
 const { closeDb } = await import('../src/server/db.ts');
 const { CoordinatorActionSchema } = await import('../src/shared/types.ts');
 const { buildCoordinatorPrompt, buildCoordinatorTurnPrompt, buildCoordinatorSystem } = await import('../src/server/prompts.ts');
@@ -29,6 +30,33 @@ const apply = (projectId: string, action: object, sessionId?: string) => {
   assert.ok(!results.some(r => r.startsWith('failed:')), results.join('\n'));
   return listTasks(projectId).at(-1)!;
 };
+
+test('plan_request creates an adhoc lead and STATUS shows its escalation; resume_request releases it', async () => {
+  const p = project(), s = createSession(p.id), r = createRequest(p.id, { title: 'Two tasks' });
+  const missing = applyActions(p.id, [{ type: 'plan_request', request: r.id }]);
+  assert.match(missing[0], /failed:.*chartered/);
+  setCharter(r.id, { objective: 'Deliver two parts', doneWhen: ['First', 'Second'] }, 'user');
+  const lead = apply(p.id, { type: 'plan_request', request: 'R1' }, s.id);
+  assert.deepEqual([lead.role, lead.kind, lead.adhoc, lead.requestId, lead.originSessionId], ['lead', 'plan', true, r.id, s.id]);
+  assert.match(statusDigest(p.id).requests!, new RegExp(`· lead T${lead.seq}`));
+  assert.match(applyActions(p.id, [{ type: 'plan_request', request: 'R1' }])[0], /already has a lead/);
+  const { finishLead, leadState } = await import('../src/server/request-lead.ts');
+  const { AgentResultSchema } = await import('../src/shared/types.ts');
+  finishLead(p, lead, AgentResultSchema.parse({ lead: { decision: 'escalate', reason: 'Choose scope' } }));
+  assert.match(statusDigest(p.id).requests!, /escalated: Choose scope/);
+  applyActions(p.id, [{ type: 'send_message', task_id: `T${lead.seq}`, text: 'Keep the charter' }]);
+  assert.equal(leadState(r.id)?.held, null);
+  finishLead(p, lead, AgentResultSchema.parse({ lead: { decision: 'escalate', reason: 'Choose again' } }));
+  applyActions(p.id, [{ type: 'resume_request', request: 'R1' }]);
+  assert.equal(leadState(r.id)?.held, null);
+  finishLead(p, lead, AgentResultSchema.parse({ lead: { decision: 'escalate', reason: 'Retry lead' } }));
+  orchestrator.retryTask(lead.id);
+  assert.equal(leadState(r.id)?.held, null);
+  assert.equal(getTask(lead.id)?.status, 'pending');
+  assert.equal((await import('../src/server/projects.ts')).mustProject(p.id).phase, p.phase);
+  assert.equal(getRole('lead').writesCode, false);
+  assert.match(buildCoordinatorSystem(p, getRole('coordinator')), /plan_request/);
+});
 
 test('chat work creates and reuses defaults; new and R3 switch defaults and reopen closed requests', () => {
   const p = project(), s = createSession(p.id, 'Chat A'), other = createSession(p.id, 'Chat B');
@@ -234,7 +262,7 @@ test('STATUS includes only open requests, related sessions and the current defau
   const second = createTask(p.id, { ...work, requestId: a.id, originSessionId: other.id });
   closeRequest(b.id);
   const digest = statusDigest(p.id, '9999', s.id);
-  assert.ok(digest.requests!.startsWith(`R1 "Open work" (default) · T${first.seq},T${second.seq} · sessions: `));
+  assert.ok(digest.requests!.startsWith(`R1 "Open work" (default) · no charter · T${first.seq},T${second.seq} · sessions: `));
   assert.deepEqual(digest.requests!.split('sessions: ')[1].split(', ').sort(), ['Chat A', 'Chat B']);
   assert.doesNotMatch(statusDigest(p.id, null, other.id).requests!, /default/);
   for (const prompt of [buildCoordinatorPrompt(p, digest, [], 'Hi'), buildCoordinatorTurnPrompt(p, digest, [], 'More')]) {
@@ -274,4 +302,81 @@ test('coordinator output parses request actions and teaches request selection an
     assert.match(prompt, /"type":"solo_task","title":"short title in the user's language"/);
     assert.match(prompt, /"type":"add_task","title":"short title in the user's language"/);
   }
+});
+
+test('Request verdicts through chat and HTTP share the same rounds and feedback', async () => {
+  const p = project(), s = createSession(p.id, 'Director');
+  const app = await buildApi('acceptance-token');
+  const headers = { 'x-plexus-token': 'acceptance-token' };
+  const feedback = '  Mục D1 còn lỗi.\nGiữ nguyên định dạng.  ';
+  try {
+    for (const via of ['chat', 'api'] as const) {
+      const r = createRequest(p.id, { title: via });
+      const ref = `R${r.seq}`, url = `/api/requests/${r.id}`;
+      const patch = (payload: object) => app.inject({ method: 'PATCH', url, headers, payload });
+      setCharter(r.id, { objective: 'Run successfully' }, 'user');
+      const first = createTask(p.id, { ...work, requestId: r.id, originSessionId: s.id, adhoc: true });
+      setStatus(first.id, 'done');
+      setStage(r.id, 'ready');
+      if (via === 'chat') apply(p.id, { type: 'verify_request', request: ref }, s.id);
+      else assert.equal((await app.inject({ method: 'POST', url: url + '/verify', headers })).statusCode, 200);
+      const evaluator = listTasks(p.id).at(-1)!;
+      assert.deepEqual([evaluator.kind, evaluator.requestId, getRequest(r.id)!.stage], ['evaluate', r.id, 'verifying']);
+      setStatus(evaluator.id, 'done');
+      const criteria = [{ id: 'D1', text: 'Run successfully', pass: false, evidence: 'Exit code 1' }];
+      addReview(r.id, evaluator.id, criteria, 'Exit code 1');
+      setStage(r.id, 'awaiting');
+      for (const invalid of [{ stage: 'verifying' }, { verdict: 'rejected', feedback: '  ' }, { stage: 'accepted', verdict: 'rejected' }]) {
+        assert.equal((await patch(invalid)).statusCode, 400);
+        assert.equal(listReviews(r.id)[0].verdict, null);
+      }
+      if (via === 'chat') apply(p.id, { type: 'reject_request', request: ref, feedback }, s.id);
+      else assert.equal((await patch({ verdict: 'rejected', feedback })).json().stage, 'rework');
+      const fix = listTasks(p.id).at(-1)!;
+      assert.equal(fix.kind, 'solo');
+      assert.ok(fix.description.includes(feedback));
+      assert.equal(listReviews(r.id)[0].feedback, feedback);
+      setStatus(fix.id, via === 'chat' ? 'failed' : 'done');
+      refreshRequests(p.id, listTasks(p.id));
+      const recheck = listTasks(p.id).at(-1)!;
+      assert.equal(recheck.kind, 'evaluate');
+      setStatus(recheck.id, 'done');
+      addReview(r.id, recheck.id, [{ ...criteria[0], pass: true, evidence: 'Exit code 0' }], 'Exit code 0');
+      setStage(r.id, 'awaiting');
+      assert.match(statusDigest(p.id, null, s.id).requests!, /· awaiting acceptance \(round 2\)/);
+      if (via === 'chat') apply(p.id, { type: 'accept_request', request: ref }, s.id);
+      else assert.equal((await patch({ stage: 'accepted' })).json().stage, 'accepted');
+      assert.equal(getRequest(r.id)!.status, 'closed');
+      const history = await app.inject({ method: 'GET', url: url + '/reviews', headers });
+      assert.deepEqual(history.json().map((row: any) => row.verdict), ['rejected', 'accepted']);
+    }
+  } finally { await app.close(); }
+});
+
+test('Request charters: set with new work and by set_request_charter; a user charter is kept unless forced', () => {
+  const p = project(), s = createSession(p.id, 'Chat');
+  const t = apply(p.id, { type: 'solo_task', title: 'Click loop', request: 'new', charter: { objective: 'Integrated auto-click', brief: 'Reuse the hotkeys', done_when: ['clicks at 10 Hz', ' '] } }, s.id);
+  const r = getRequest(t.requestId!)!;
+  assert.equal(r.objective, 'Integrated auto-click');
+  assert.deepEqual(r.doneWhen, ['clicks at 10 Hz']);
+  assert.equal(r.charterBy, 'coordinator');
+  apply(p.id, { type: 'add_task', title: 'Hotkeys', request: `R${r.seq}`, charter: { objective: 'Something else' } }, s.id);
+  assert.equal(getRequest(r.id)!.objective, 'Integrated auto-click', 'joining work does not replace a charter');
+  assert.match(statusDigest(p.id, null, s.id).requests!, /objective: Integrated auto-click/);
+
+  const set = (action: object, by = 'coordinator') => applyActions(p.id, [CoordinatorActionSchema.parse({ type: 'set_request_charter', request: `R${r.seq}`, ...action })], by as any, s.id)[0];
+  assert.match(set({ objective: 'Auto-click shipped' }), /charter of R\d+ set/);
+  assert.equal(getRequest(r.id)!.brief, 'Reuse the hotkeys', 'fields not given are kept');
+  setCharter(r.id, { objective: 'Director objective' }, 'user');
+  assert.match(statusDigest(p.id, null, s.id).requests!, /objective \(by user\): Director objective/);
+  assert.match(set({ objective: 'Coordinator rewrite' }), /kept: the user wrote it/);
+  assert.equal(getRequest(r.id)!.objective, 'Director objective');
+  assert.match(set({ objective: 'Asked to change', force: true }), /set/);
+  assert.equal(getRequest(r.id)!.charterBy, 'coordinator');
+  set({ objective: 'Approved' }, 'user');
+  assert.equal(getRequest(r.id)!.charterBy, 'user', 'an action the user approved writes a user charter');
+
+  apply(p.id, { type: 'solo_task', title: 'Bare', request: 'new' }, s.id);
+  assert.match(statusDigest(p.id, null, s.id).requests!, /no charter/);
+  assert.match(buildCoordinatorSystem(p, getRole('coordinator'), true), /set_request_charter/);
 });

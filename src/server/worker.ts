@@ -233,7 +233,7 @@ export async function runAttempt(p: Project, task: Task, account: Account): Prom
     const skills = materializeSkills(wt, role.skills);
     const progress = readFileSync(join(wt, PROGRESS_FILE), 'utf8');
     rmSync(join(wt, RESULT_FILE), { force: true });
-    writeFileSync(join(wt, CONTRACT_FILE), contractText(task.kind));
+    writeFileSync(join(wt, CONTRACT_FILE), contractText(task));
     const prov = account.provider;
     // A single-agent task runs on the coordinator's model/effort (a strong model) unless the task overrides it.
     const choice = taskModelChoice(p, task, role, prov);

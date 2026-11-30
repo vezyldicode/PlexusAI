@@ -18,13 +18,15 @@ test('request migration preserves populated legacy tasks and sessions without ba
   const session = createSession('legacy', 'Old chat');
   const version = (getDb().prepare('SELECT v FROM schema_version').get() as { v: number }).v;
   closeDb();
-  // Restore the schema just before requests, keeping the existing rows and earlier columns.
+  // Restore the schema just before Requests, keeping earlier task and session rows.
   const legacy = new DatabaseSync(paths.db);
   legacy.exec(`ALTER TABLE tasks DROP COLUMN request_id;
     ALTER TABLE tasks DROP COLUMN follows;
     ALTER TABLE chat_sessions DROP COLUMN request_id;
+    DROP TABLE request_reviews;
+    DROP TABLE request_leads;
     DROP TABLE requests;`);
-  legacy.prepare('UPDATE schema_version SET v = ?').run(version - 1);
+  legacy.prepare('UPDATE schema_version SET v = ?').run(version - 4);
   legacy.close();
   try {
     const db = getDb();

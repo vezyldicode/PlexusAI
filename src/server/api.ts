@@ -21,7 +21,7 @@ import {
 import { deleteRole, listRoles, resetRole, saveRole } from './roles.ts';
 import { createSkill, deleteSkill, installSkill, listSkills, removeTemp, setSkillEnabled, skillFiles } from './skills.ts';
 import { countByStatus, findTask, getTask, listRuns, listTasks, shortId, updateTask } from './tasks.ts';
-import { closeRequest, getRequest, listRequests, reopenRequest, updateRequest } from './requests.ts';
+import { closeRequest, getRequest, listRequests, listReviews, reopenRequest, setCharter, updateRequest } from './requests.ts';
 import type { Run } from '../shared/types.ts';
 import { projectUsage } from './usage.ts';
 import { readLogTurns, turnMessages } from './runlog.ts';
@@ -271,12 +271,31 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
 
   // ---- requests
   app.get('/api/projects/:id/requests', async req => { mustProject(id(req)); return listRequests(id(req)); });
+  app.get('/api/requests/:id/reviews', async req => {
+    if (!getRequest(id(req))) throw new Error('no such request');
+    return listReviews(id(req));
+  });
+  app.post('/api/requests/:id/verify', async req => {
+    orchestrator.verifyRequest(id(req));
+    return getRequest(id(req));
+  });
   app.patch('/api/requests/:id', async req => {
     const b = body(req);
     if (!getRequest(id(req))) throw new Error('no such request');
+    if ('stage' in b || 'verdict' in b || 'feedback' in b) {
+      const keys = Object.keys(b);
+      if (b.stage === 'accepted' && keys.length === 1) orchestrator.acceptRequest(id(req));
+      else if (b.verdict === 'rejected' && typeof b.feedback === 'string' && b.feedback.trim() && keys.length === 2) orchestrator.rejectRequest(id(req), b.feedback);
+      else throw new Error('send {stage: "accepted"} or {verdict: "rejected", feedback: "your comments"}');
+      return getRequest(id(req));
+    }
     if ('title' in b && typeof b.title !== 'string') throw new Error('title must be a string');
     if ('status' in b && !['open', 'closed'].includes(b.status)) throw new Error('status must be open or closed');
+    for (const k of ['objective', 'brief'] as const) if (k in b && typeof b[k] !== 'string') throw new Error(`${k} must be a string`);
+    if ('doneWhen' in b && !(Array.isArray(b.doneWhen) && b.doneWhen.every((x: unknown) => typeof x === 'string'))) throw new Error('doneWhen must be a list of strings');
     if ('title' in b) updateRequest(id(req), { title: b.title });
+    // A charter edited here comes from the user: the coordinator then leaves it alone.
+    if ('objective' in b || 'brief' in b || 'doneWhen' in b) setCharter(id(req), { objective: b.objective, brief: b.brief, doneWhen: b.doneWhen }, 'user');
     if ('status' in b) return b.status === 'closed' ? closeRequest(id(req)) : reopenRequest(id(req));
     return getRequest(id(req));
   });
