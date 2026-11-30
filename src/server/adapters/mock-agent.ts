@@ -118,8 +118,10 @@ switch (meta.kind) {
       plan(todo, 1); tool('mcp__plexus__plexus_task_log', { id: 'T1' }); tool('Bash', { command: 'git log --oneline -5' }); await sleep(Math.max(delay, 600));
       plan(todo, 2); await sleep(Math.max(delay, 600)); plan(todo, 3);
     }
-    if (/pause|dừng/i.test(msg)) actions.push({ type: 'pause' });
-    if (/resume|tiếp tục/i.test(msg)) actions.push({ type: 'resume' });
+    if (!actions.length) {
+      if (/pause|dừng/i.test(msg)) actions.push({ type: 'pause' });
+      else if (/resume|tiếp tục/i.test(msg)) actions.push({ type: 'resume' });
+    }
     const solo = msg.match(/do:\s*(.+)/i);
     if (solo) actions.push({ type: 'solo_task', title: solo[1], description: `FILE: ${slug(solo[1])}.txt` });
     const add = msg.match(/add task:?\s*(.+)/i);
@@ -153,6 +155,15 @@ switch (meta.kind) {
   case 'plan':
     result.tasks = mockPlan();
     break;
+  case 'checkpoint': {
+    const pending = prompt.match(/- (T\d+) \[pending\]/)?.[1];
+    result.lead = cfg.leadEscalate
+      ? { decision: 'escalate', reason: 'Director must resolve the charter conflict' }
+      : { decision: 'adjust', reason: 'Keep the remaining task aligned with D2',
+          update_tasks: pending ? [{ id: pending, description: 'FILE: adjusted.txt' }] : [] };
+    result.summary = `lead checkpoint ${resumeId ? `resumed ${resumeId}` : 'fresh'}`;
+    break;
+  }
   case 'solo': {
     // One agent does everything: the files named in the task (FILE: x), else the mock project's files.
     // `soloFirstFiles`: what the first round writes; `soloNoProgress`: later rounds change nothing (a stalled agent).
@@ -196,6 +207,17 @@ switch (meta.kind) {
     break;
   }
   case 'evaluate': {
+    // Numbered Request criteria of the form "D1: alpha.txt exists" are checked in the evaluator's actual checkout.
+    const files = new Map([...prompt.matchAll(/\b(D[1-9]\d*)\b[^\w\n]{1,8}([\w.-]+\.txt) exists\b/g)].map(m => [m[1], m[2]]));
+    if (files.size) {
+      const criteria = [...files].map(([id, file]) => {
+        const pass = existsSync(file);
+        return { id, pass, evidence: `${file} ${pass ? 'found' : 'missing'} in the merged checkout` };
+      });
+      result.evaluation = { complete: criteria.every(c => c.pass), criteria,
+        report: `Try it by opening ${[...files.values()].join(', ')}. Limitation: only file presence was checked.` };
+      break;
+    }
     const missing = ['alpha.txt', 'beta.txt', ...(cfg.extraFiles ?? [])].filter(f => !existsSync(f));
     result.evaluation = {
       complete: missing.length === 0,

@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Account, ChatMessage, Project, Role, Task } from '../shared/types.ts';
 import { appRoot, paths } from './paths.ts';
-import { laneNotes, profileFor, PROFILES, projectContext } from './context.ts';
+import { laneNotes, profileFor, PROFILES, projectContext, requestSection } from './context.ts';
+import { getRequest } from './requests.ts';
 import { readDecisions, readMemory } from './projects.ts';
 import { directivesChangedAt, directivesFor, readerOf } from './directives.ts';
 import { getTask, isUserFollowUp, shortId } from './tasks.ts';
@@ -25,7 +26,7 @@ const COMMON_FIELDS = `  "status": "done" | "partial" | "blocked" | "failed",
   "questions": [{ "question": "...", "default_answer": "the assumption you used" }],
   "follow_up_tasks": [{ "title": "...", "description": "...", "role": "implementer", "acceptance": ["..."], "paths": ["files or directories it will change"], "ac_ids": ["AC3"] }]`;
 
-const PLAN_TASKS = `  "tasks": [{ "key": "auth-api", "title": "...", "description": "...", "role": "implementer", "depends_on": ["db-schema"], "acceptance": ["..."], "paths": ["src/auth/", "test/auth.test.ts"], "ac_ids": ["AC3", "AC7"] }]
+const PLAN_TASKS = `  "tasks": [{ "key": "auth-api", "title": "...", "description": "...", "role": "implementer", "depends_on": ["db-schema"], "follows": [], "acceptance": ["..."], "paths": ["src/auth/", "test/auth.test.ts"], "ac_ids": ["AC3", "AC7"] }]
   (ac_ids: the acceptance criteria each task serves; the task's agent sees only those criteria)`;
 const EVALUATION = `  "evaluation": { "complete": false, "criteria": [{ "id": "AC1", "pass": true, "evidence": "..." }], "report": "markdown" }
   (pass: true | false | "blocked". "blocked" = cannot be checked here: a dependency or tool that may not be installed, a
@@ -41,6 +42,7 @@ const KIND_FIELDS: Partial<Record<Task['kind'], string>> = {
   "acceptance_criteria": [{ "id": "AC1", "criterion": "...", "verify": "how to check" }],
 ${CODEMAP}`,
   plan: PLAN_TASKS,
+  checkpoint: `  "lead": { "decision": "continue" | "adjust" | "escalate", "update_tasks": [{"id":"T50","description":"..."}], "cancel_tasks": ["T51"], "add_tasks": [{"key":"next","title":"...","description":"...","role":"implementer","depends_on":[],"follows":[],"acceptance":[],"paths":[],"ac_ids":["D1"]}], "messages": [{"id":"T52","text":"..."}], "reason": "..." }`,
   architect: `${PLAN_TASKS},\n${CODEMAP}`,
   compact: `  "decisions_digest": [{ "title": "...", "decision": "...", "rationale": "...", "paths": ["..."], "ac_ids": ["..."] }]`,
   review: `  "review": { "verdict": "approve" | "changes_requested", "comments": ["file:line — what to change"] }`,
@@ -50,8 +52,9 @@ ${CODEMAP},
   "escalate": null | { "reason": "why the rest needs a team (only when the work splits into large independent parts)" }`,
 };
 
-function outputContract(kind: Task['kind']): string {
-  const extra = KIND_FIELDS[kind];
+function outputContract(t: Pick<Task, 'kind' | 'requestId'>): string {
+  const extra = t.kind === 'evaluate' && t.requestId ? EVALUATION.replace('"AC1"', '"D1"') :
+    t.kind === 'plan' && t.requestId ? `${PLAN_TASKS}\nUse D1..Dn for ac_ids. Escalate instead of planning unsafe work with:\n${KIND_FIELDS.checkpoint}` : KIND_FIELDS[t.kind];
   return `# OUTPUT CONTRACT
 When finished, write this JSON object to \`${RESULT_FILE}\` (create the folder if needed; it is git-ignored; UTF-8):
 {
@@ -63,7 +66,7 @@ compacted, read that file again before you write the result.`;
 }
 
 /** Text of the contract file written into the worktree (see CONTRACT_FILE). */
-export const contractText = (kind: Task['kind']): string => `${outputContract(kind)}\n${DECISION_SCOPE}\n`;
+export const contractText = (t: Task): string => `${outputContract(t)}\n${DECISION_SCOPE}\n`;
 
 function taskSection(p: Project, t: Task): string {
   const parts = [`# TASK ${shortId(t)}: ${t.title}`, `- kind: ${t.kind}\n- role: ${t.role}\n- main branch: ${baseRef(p)}${t.branch ? `\n- your branch: ${t.branch}` : ''}`];
@@ -113,16 +116,20 @@ const metaBlock = (role: Role, t: Task) => `<!-- plexus-meta\nrole: ${role.name}
  */
 export function buildTaskParts(p: Project, t: Task, role: Role, account: Account, progress: string, skills: string[]): { system: string; prompt: string } {
   const ctx = projectContext(p, profileFor(t), t);
-  const system = `# RULES\n${base()}\n\n# YOUR ROLE: ${role.name}\n${role.instructions}`;
+  const scope = t.kind === 'evaluate' && t.requestId
+    ? '\nFor this Request, grade only its numbered D criteria. Use the project goal and recorded decisions to check alignment. Describe conflicts, how to try the result, and limitations in the report.'
+    : '';
+  const system = `# RULES\n${base()}\n\n# YOUR ROLE: ${role.name}\n${role.instructions}${scope}`;
   const prompt = [
     ctx.shared,
+    requestSection(t),
     skills.length ? `# SKILLS\nThese skills are installed in this repository (.claude/skills or .agents/skills); use them when relevant: ${skills.join(', ')}` : '',
     ctx.task ? `# PROJECT CONTEXT FOR THIS TASK\n${ctx.task}` : '',
     laneNotes(p, t),
     taskSection(p, t),
     inboxSection(t),
     continuationSection(t, account, progress),
-    `${outputContract(t.kind)}\n${DECISION_SCOPE}`,
+    `${outputContract(t)}\n${DECISION_SCOPE}`,
     metaBlock(role, t),
   ].filter(Boolean).join('\n\n');
   return { system, prompt };
@@ -146,6 +153,20 @@ function resumeDirectives(p: Project, t: Task): string {
   const mine = directivesFor(p, readerOf(t));
   if (!mine && !changed) return '';
   return `## Directives from the user (must be followed; this list replaces any earlier one)\n${mine || '(none for you now: earlier directives no longer apply)'}`;
+}
+
+/**
+ * The Request section in a resumed conversation: sent again only when its charter changed since the conversation's last
+ * call, or when a new task continues a conversation that worked for another Request (or for none).
+ */
+export function resumeRequest(t: Task): string {
+  const r = t.requestId ? getRequest(t.requestId) : null;
+  if (!r) return '';
+  const prev = t.laneFrom && t.attempts === 0 && !t.error ? getTask(t.laneFrom) : null;
+  const otherRequest = !!prev && prev.requestId !== t.requestId;
+  const changed = !!r.charterAt && (!t.cliUsedAt || r.charterAt > t.cliUsedAt);
+  if (!otherRequest && !changed) return '';
+  return `${requestSection(t)}${changed && !otherRequest ? '\n\n(The charter of this Request changed: it replaces the one you saw before.)' : ''}`;
 }
 
 function newDecisions(p: Project, since: string | null): string {
@@ -179,11 +200,12 @@ unfinished earlier work unless the message asks for it.`
     `# NEXT STEP IN THIS CONVERSATION\nYou are continuing in the same worktree and conversation as before, now as the ${role.name}. The rules, project\ncontext and your earlier work above still apply. ${how}${fromUser}`,
     t.kind === 'ingest' ? `## Goal (may have changed)\n${readMemory(p, 'goal.md') || p.goal || '(see documentation)'}` : '',
     directives,
+    t.role === 'lead' ? requestSection(t) : resumeRequest(t),
     newDecisions(p, t.cliUsedAt),
     taskSection(p, t),
     inboxSection(t),
     again && progress.trim() ? `## Current ${PROGRESS_FILE}\n${head(progress, 3_000)}` : '',
-    `${outputContract(t.kind)}\n${DECISION_SCOPE}`,
+    `${outputContract(t)}\n${DECISION_SCOPE}`,
     metaBlock(role, t),
   ].filter(Boolean).join('\n\n');
 }
@@ -205,9 +227,10 @@ current directory, branch ${t.branch ?? '(see TASK)'}, created from ${baseRef(p)
 not yours to edit. Use what you already learned above (files, causes, decisions) instead of searching again.`,
     system,
     `## Directives from the user for you (must be followed; they replace any directives in the conversation above)\n${directives || '(none)'}`,
+    requestSection(t),
     taskSection(p, t),
     inboxSection(t),
-    `${outputContract(t.kind)}\n${DECISION_SCOPE}`,
+    `${outputContract(t)}\n${DECISION_SCOPE}`,
     metaBlock(role, t),
   ].filter(Boolean).join('\n\n');
 }
@@ -311,8 +334,12 @@ function coordinatorOutput(tools: boolean): string {
   return `# OUTPUT
 When work depends on a file the user attached (a screenshot or design to match, a log, a spec, a data file...; see CHAT ATTACHMENTS), include its id in the task action's optional "attachments" array: the agent gets the file. Omit it only if the file merely selected an option and everything needed is fully written in the description. If unsure, include it.
 ## Requests
+Use plan_request for a chartered Request needing two or more tasks. One piece of work stays a solo_task. The lead plans the tasks and checks alignment after merges without changing the project pipeline.
+{"type":"plan_request","request":"R3"} → plan a chartered Request with a lead.
+{"type":"resume_request","request":"R3"} → release a lead escalation after the user has answered; send_message to the lead also releases the hold and queues the answer.
 Name new Requests in the language the user writes in, not English by default. New Requests inherit the task title: write solo_task and add_task titles in the user's language, preserving technical names. Do not rename existing Requests when the language changes. set_session_request with "new" inherits the chat title, so keep that title in the user's language too.
 solo_task/add_task/continue_task accept optional "request":"R3"|"new" and "follows":["T15"] (earlier tasks whose results this work changes; list them when you already know them, Plexus also links them from the files at merge). Work whose purpose differs from the default request's title uses "new"; work fixing earlier tasks lists them in "follows" and joins their request. If work matches an open request from another session, ask the user before creating a task. A user message naming #R3 means request "R3". Selecting a request makes it this session's default and reopens it; continue_task always keeps the original task's request, ignoring "request".
+Every Request has a charter that each of its agents reads: "objective" (the end result the Request must reach), optional "brief" (instructions: scope, constraints, how it fits the project) and "done_when" (2-5 verifiable criteria). With "request":"new" (or when work creates a Request), add "charter":{"objective":"...","brief":"...","done_when":["..."]} to solo_task/add_task: write it from the user's words, in the user's language, aligned with the project goal, adding no scope of your own. A Request listed with "no charter" gets one with set_request_charter when the user's intent is clear. A charter marked "(by user)" was written by the user: never change it unless the user asks (then set "force": true).
 End with ONLY one JSON object (no prose after it):
 { "reply": "your answer to the user", "actions": [ ... ], "proposal": null | { "summary": "what will change and why", "actions": [ ... ] } }
 "actions" are applied after your reply${tools ? '; do not repeat what you already did with the plexus tools' : ''}. Action types:
@@ -328,7 +355,11 @@ End with ONLY one JSON object (no prose after it):
 {"type":"retry_task","task_id":"T5"}
 {"type":"reprioritize","task_id":"T5","priority":90}
 {"type":"update_task","task_id":"T5","description":"new description"}
-{"type":"close_request","request":"R3"}
+{"type":"set_request_charter","request":"R3","objective":"...","brief":"optional","done_when":["optional"]} → sets the given fields; a user-written charter needs "force": true and the user's request.
+{"type":"verify_request","request":"R3"} → start internal verification only when the user asks or has agreed. A ready notice alone never authorizes verification.
+{"type":"accept_request","request":"R3"} → “duyệt R3” or “accept R3” records the user's acceptance of the latest report and closes R3.
+{"type":"reject_request","request":"R3","feedback":"the user's words verbatim"} → return the Request for repair and another check. Copy the user's feedback exactly.
+{"type":"close_request","request":"R3"} → close without accepting.
 {"type":"reopen_request","request":"R3"}
 {"type":"move_task","task_id":"T5","request":"R3"} → reassign only this task.
 {"type":"set_session_request","request":"R3"} → select a default; "new" creates one, "none" clears it.

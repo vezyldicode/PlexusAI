@@ -8,7 +8,7 @@ const task = (seq: number, extra: Partial<Task> = {}): Task => ({
   id: `p-T${seq}`, seq, title: `Task ${seq}`, kind: 'build', status: 'running',
   adhoc: true, parentId: null, deps: [], follows: [], laneFrom: null, ...extra,
 } as Task);
-const request = (seq: number, status: Request['status'] = 'open'): Request => ({ id: `r${seq}`, projectId: 'p', seq, title: `Request ${seq}`, status, createdAt: '', updatedAt: '', closedAt: null });
+const request = (seq: number, status: Request['status'] = 'open'): Request => ({ id: `r${seq}`, projectId: 'p', seq, title: `Request ${seq}`, status, stage: null, objective: '', brief: '', doneWhen: [], charterBy: null, charterAt: null, createdAt: '', updatedAt: '', closedAt: null });
 
 test('Request drops move, clear on From chat, or do nothing on the same or pipeline lane', () => {
   assert.equal(requestDrop('r1', 'r2'), 'r2');
@@ -37,11 +37,28 @@ test('From chat remains an empty drop destination when all chat tasks have Reque
 });
 
 test('follows draws one edge per earlier task; reusing a conversation (laneFrom) draws none', () => {
-  const tasks = [task(18), task(19, { follows: ['p-T18'] }), task(20, { laneFrom: 'p-T19' }), task(21, { follows: ['p-T18', 'p-T19', 'p-T18'] })];
+  const tasks = [task(18), task(19, { follows: ['p-T18'] }), task(20, { laneFrom: 'p-T19' }), task(21, { follows: ['p-T18', 'p-T20', 'p-T18'] })];
   const graph = layout(tasks, true);
   const edges = graph.edges.filter(e => e.kind === 'follows');
-  assert.deepEqual(edges.map(e => [e.from, e.to]), [['p-T18', 'p-T19'], ['p-T18', 'p-T21'], ['p-T19', 'p-T21']]);
+  assert.deepEqual(edges.map(e => [e.from, e.to]), [['p-T18', 'p-T19'], ['p-T18', 'p-T21'], ['p-T20', 'p-T21']]);
   assert.ok(graph.edges.some(e => e.kind === 'assign' && e.to === 'p-T20'), 'a lane continuation without follows is a chain root');
+});
+
+test('links the chain already implies are not drawn, so no edge runs under the cards', () => {
+  const tasks = [
+    task(43, { requestId: 'r1' }),
+    task(45, { requestId: 'r1', follows: ['p-T43'] }),
+    task(46, { requestId: 'r1', follows: ['p-T43', 'p-T45'] }),
+    task(47, { requestId: 'r1', follows: ['p-T43', 'p-T45', 'p-T46'], deps: ['p-T45'] }),
+    task(48, { requestId: 'r1', parentId: 'p-T47', follows: ['p-T43'] }),
+    task(49, { requestId: 'r1', follows: ['p-T50'] }),
+    task(50, { requestId: 'r1', follows: ['p-T49'] }),
+  ];
+  const graph = layout(tasks, true, [request(1)]);
+  assert.deepEqual(graph.edges.filter(e => e.kind !== 'assign').map(e => [e.kind, e.from, e.to]).sort(), [
+    ['follows', 'p-T43', 'p-T45'], ['follows', 'p-T45', 'p-T46'], ['follows', 'p-T46', 'p-T47'],
+    ['follows', 'p-T49', 'p-T50'], ['follows', 'p-T50', 'p-T49'], ['parent', 'p-T47', 'p-T48'],
+  ], 'only adjacent links remain, and a cycle still terminates');
 });
 
 test('coordinator connects only to chat chain roots, including finished and independent roots', () => {
@@ -116,7 +133,7 @@ test('closed or completed Requests collapse and hide with finished lanes', () =>
 });
 
 test('Request block widths fit measured titles when collapsed and task columns when expanded', () => {
-  assert.equal(requestLaneWidth(true, 8, 123.4), 204);
+  assert.equal(requestLaneWidth(true, 8, 123.4), 232);
   assert.equal(requestLaneWidth(false, 1, 1000), NODE_W);
   assert.equal(requestLaneWidth(false, 3, 10), NODE_W + 2 * 256);
   const tasks = [
@@ -130,8 +147,27 @@ test('Request block widths fit measured titles when collapsed and task columns w
   assert.equal(graph.lanes.find(l => l.requestId === 'r1')!.w, NODE_W + 2 * 256);
   assert.equal(graph.lanes.find(l => l.requestId === 'r2')!.w, NODE_W, 'a neighbouring chain does not widen a single-task Request');
   const collapsed = layout(tasks, true, requests, new Map([['r1', true], ['r2', true]]), title => title.includes('Sửa') ? 150 : 90);
-  assert.deepEqual(collapsed.lanes.filter(l => l.requestId).map(l => [l.w, l.collapsed]), [[230, true], [170, true]]);
+  assert.deepEqual(collapsed.lanes.filter(l => l.requestId).map(l => [l.w, l.collapsed]), [[258, true], [198, true]]);
   assert.equal(collapsed.nodes.length, 0, 'active Requests can also collapse');
   assert.ok(collapsed.lanes[0].h < graph.lanes[0].h);
   assert.equal(layout(tasks, true, requests, new Map([['r1', false]])).nodes.length, 4, 'a second title click restores the chain');
+});
+
+test('Request stage badges reserve measured width in collapsed headers without widening task columns', () => {
+  const tasks = [task(1, { requestId: 'r1' })];
+  for (const [stage, label] of [['ready', 'Ready'], ['verifying', 'Verifying'], ['awaiting', 'Awaiting acceptance'], ['rework', 'Rework'], ['accepted', 'Accepted']] as const) {
+    const requests = [{ ...request(1), stage }];
+    const measured: string[] = [];
+    const graph = layout(tasks, true, requests, new Map([['r1', true]]), text => { measured.push(text); return text === label ? 111.2 : 90.1; });
+    assert.equal(graph.lanes[0].stageLabel, label);
+    assert.deepEqual(measured, ['R1 Request 1', label]);
+    assert.equal(graph.lanes[0].w, 91 + 108 + 112 + 20);
+    assert.equal(layout(tasks, true, requests).lanes[0].w, NODE_W);
+    assert.equal(layout(tasks, true, requests).lanes[0].stageLabel, label);
+  }
+  for (const stage of [null, 'open'] as const) {
+    const lane = layout(tasks, true, [{ ...request(1), stage }], new Map([['r1', true]]), () => 90).lanes[0];
+    assert.equal(lane.stageLabel, null);
+    assert.equal(lane.w, 198);
+  }
 });

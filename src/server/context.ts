@@ -3,11 +3,12 @@
 // Every agent turn re-reads the whole prompt, so the prompt carries only what the task needs: a short project summary,
 // the acceptance criteria and decisions that concern it, and one-line indexes of the rest. Full copies of the memory
 // are written to .plexus-task/context/ in the task's worktree for the agent to open when it needs more.
-import { cpSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Project, Task, TaskKind } from '../shared/types.ts';
 import { acMark, handoffDir, readAcceptance, readDecisions, readHandoff, readMemory, type AcceptanceItem, type DecisionEntry } from './projects.ts';
-import { getTask, normAcIds, pathsOverlap, shortId } from './tasks.ts';
+import { getTask, listTasks, normAcIds, pathsOverlap, shortId } from './tasks.ts';
+import { getRequest, hasCharter } from './requests.ts';
 import { appConfig } from './config.ts';
 import { directivesFor, readerOf } from './directives.ts';
 
@@ -35,6 +36,7 @@ export const PROFILES: Record<TaskKind | 'coordinator' | 'gap', ContextProfile> 
   ingest: { brief: 'none', acceptance: 'none', decisions: 'full', issues: 'none' },
   architect: { brief: 'full', acceptance: 'full', decisions: 'full', issues: 'none', codemap: true },
   plan: FULL,
+  checkpoint: FULL,
   build: WORKER,
   fix: WORKER,
   custom: WORKER,
@@ -53,6 +55,7 @@ export const PROFILES: Record<TaskKind | 'coordinator' | 'gap', ContextProfile> 
 
 /** The profile of a task: chat requests and gap rounds (a solo task with the open criteria as acIds) get the worker profile. */
 export function profileFor(t: Task): ContextProfile {
+  if (t.kind === 'evaluate' && t.requestId) return { ...PROFILES.evaluate, acceptance: 'none' };
   if (t.kind === 'solo' && t.adhoc) return PROFILES.custom;
   if (t.kind === 'solo' && t.acIds.length) return PROFILES.gap;
   return PROFILES[t.kind] ?? PROFILES.custom;
@@ -181,6 +184,30 @@ export function laneNotes(p: Project, t: Task): string {
   return notes ? `## Notes left by the previous agent on this work (${shortId(prev)}: ${prev.title})\n${tail(notes, appConfig().laneNotesChars)}` : '';
 }
 
+/** Most other tasks of the Request listed in a prompt (the newest). */
+const REQUEST_TASKS = 15;
+
+/**
+ * The Request a task belongs to: its charter (objective, instructions, done-when) and the other tasks in it, so the
+ * agent keeps its part aligned with the Request's end result. Empty for tasks without a Request.
+ */
+export function requestSection(t: Task): string {
+  const r = t.requestId ? getRequest(t.requestId) : null;
+  if (!r) return '';
+  const parts = [`# REQUEST R${r.seq}: ${r.title}`];
+  if (r.objective) parts.push(`## Objective (the end result of this Request)\n${r.objective}`);
+  if (r.brief) parts.push(`## Instructions\n${r.brief}`);
+  if (r.doneWhen.length) parts.push(`## Request done when\n${r.doneWhen.map((d, i) => `- D${i + 1}. ${d}`).join('\n')}`);
+  if (!hasCharter(r)) parts.push('(No charter written yet: the title is the purpose.)');
+  parts.push('Your task is one part of this Request: keep it aligned with the objective. Report in `issues` when the task as written would work against it.');
+  const others = listTasks(t.projectId).filter(x => x.requestId === r.id && x.id !== t.id && x.kind !== 'coordinator');
+  if (others.length) {
+    const shown = t.role === 'lead' ? others : others.slice(-REQUEST_TASKS);
+    parts.push(`## Other tasks of this Request${others.length > shown.length ? ` (newest ${shown.length} of ${others.length})` : ''}\n${shown.map(x => `- ${shortId(x)} [${x.status}] ${x.title}${t.role === 'lead' ? `\n  ${x.description}\n  Summary: ${x.result?.summary || '(none)'}` : ''}`).join('\n')}`);
+  }
+  return parts.join('\n\n');
+}
+
 /**
  * Project context split in two: `shared` is the same for every task with this profile (kept early in the prompt so
  * providers that cache by prefix can reuse it), `task` depends on the task itself.
@@ -205,9 +232,13 @@ export function projectContext(p: Project, prof: ContextProfile, t: Task | null)
 }
 
 /** Full copies of the project memory in the task's worktree (git-ignored), for the agent to read on demand. */
-export function writeContextFiles(p: Project, wt: string, t?: Pick<Task, 'role' | 'paths'>): void {
+export function writeContextFiles(p: Project, wt: string, t?: Task): void {
   const dir = join(wt, CONTEXT_DIR);
   mkdirSync(dir, { recursive: true });
+  // The charter of the task's Request (and its other tasks); absent for tasks without one.
+  const request = t ? requestSection(t) : '';
+  if (request) writeFileSync(join(dir, 'request.md'), request + '\n');
+  else rmSync(join(dir, 'request.md'), { force: true });
   for (const f of ['goal.md', 'summary.md', 'brief.md', 'acceptance.md', 'decisions.md', 'directives.md', 'known-issues.md', 'codemap.md', 'open-gaps.md']) {
     // Directives: only the ones for this agent (a coordinator-only rule read here would make it wait for a reply).
     const text = f === 'directives.md' && t ? directivesFor(p, readerOf(t)) : readMemory(p, f);

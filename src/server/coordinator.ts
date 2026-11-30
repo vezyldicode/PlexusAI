@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { AgentResultSchema, CoordinatorOutputSchema, type ChatActivity, type ChatSession, type CoordinatorAction, type CoordinatorOutput, type Project, type Task } from '../shared/types.ts';
+import { AgentResultSchema, CoordinatorOutputSchema, type ChatActivity, type Request, type ChatSession, type CoordinatorAction, type CoordinatorOutput, type Project, type Task } from '../shared/types.ts';
 import { applyClassification, getAccount, listAccounts, runningByAccount } from './accounts.ts';
 import { adapterFor } from './adapters/index.ts';
 import type { McpServerSpec } from './adapters/types.ts';
@@ -8,7 +8,8 @@ import { parsePlan } from './adapters/plan.ts';
 import { plexusMcp } from './mcp/spec.ts';
 import { addUsage } from './usage.ts';
 import { autoTitle, defaultSession, listSessions, mustSession, setCliSession, setSessionCoordinator, updateSession } from './chat.ts';
-import { closeRequest, createRequest, findRequest, listRequests, reopenRequest } from './requests.ts';
+import { closeRequest, createRequest, findRequest, hasCharter, latestReviewRound, listRequests, reopenRequest, setCharter } from './requests.ts';
+import { latestLead, leadState, planRequest, resumeLead } from './request-lead.ts';
 import { now } from './db.ts';
 import { effortForRun } from './models.ts';
 import { bus, recentEvents } from './events.ts';
@@ -32,6 +33,9 @@ import type { AttachmentRef } from './attachments.ts';
 /** The chat attachment ids an action names (`attachments`, or `images` as older prompts wrote it). */
 const attachedIds = (a: { attachments?: string[]; images?: string[] }) => [...(a.attachments ?? []), ...(a.images ?? [])];
 
+/** A charter as an action carries it. */
+type CharterInput = { objective: string; brief?: string; done_when?: string[] };
+
 /** One short line per event: time, task, what happened, title (details are in plexus_task / plexus_task_log). */
 export function eventLine(e: { type: string; data: any; createdAt: string }): string {
   const d = e.data ?? {};
@@ -54,7 +58,11 @@ export function statusDigest(projectId: string, since?: string | null, sessionId
   const requests = listRequests(projectId).filter(r => r.status === 'open').map(r => {
     const work = tasks.filter(t => t.requestId === r.id);
     const chats = sessions.filter(s => s.requestId === r.id || work.some(t => t.originSessionId === s.id));
-    return `R${r.seq} ${JSON.stringify(r.title)}${r.id === current ? ' (default)' : ''} · ${work.map(shortId).join(',') || '-'} · sessions: ${chats.map(s => s.title || s.id).join(', ') || '-'}`;
+    const obj = r.objective.replace(/\s+/g, ' ').trim();
+    const charter = obj ? ` · objective${r.charterBy === 'user' ? ' (by user)' : ''}: ${obj.length > 120 ? `${obj.slice(0, 119)}…` : obj}` : ' · no charter';
+    const stage = r.stage === 'awaiting' ? `awaiting acceptance (round ${latestReviewRound(r.id)})` : r.stage;
+    const lead = latestLead(tasks, r.id), held = leadState(r.id)?.held;
+    return `R${r.seq} ${JSON.stringify(r.title)}${r.id === current ? ' (default)' : ''}${charter}${stage && stage !== 'open' ? ` · ${stage}` : ''}${lead ? ` · lead ${shortId(lead)}` : ''}${held != null ? ` · escalated: ${held}` : ''} · ${work.map(shortId).join(',') || '-'} · sessions: ${chats.map(s => s.title || s.id).join(', ') || '-'}`;
   }).join('\n');
   const active = tasks.filter(t => !['done', 'cancelled'].includes(t.status));
   const fmt = (t: Task) => `${shortId(t)} [${t.status}] (${t.role}${t.accountId ? ` @${t.accountId}` : ''}${t.pinnedAccountId ? ` pin:${t.pinnedAccountId}` : ''}) ${t.title}` +
@@ -160,12 +168,20 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
     if (s.requestId) return s.requestId;
     return listTasks(projectId).filter(t => t.originSessionId === s.id && t.requestId).at(-1)?.requestId ?? null;
   };
-  const workRequest = (ref: string | undefined, title: string, follows?: string[]): string | null => {
+  // Charters written by the user stay as they are unless the user asked (force) or approved this action (by !== coordinator).
+  const charterBy = by === 'coordinator' ? 'coordinator' as const : 'user' as const;
+  const writeCharter = (r: Request, c: CharterInput, force = false): Request | null => {
+    if (r.charterBy === 'user' && charterBy === 'coordinator' && !force) return null;
+    return setCharter(r.id, { objective: c.objective, brief: c.brief, doneWhen: c.done_when }, charterBy);
+  };
+  const workRequest = (ref: string | undefined, title: string, follows?: string[], charter?: CharterInput): string | null => {
     const s = session();
     if (ref === undefined && !s) return null;
     const known = ref === undefined ? inferredRequest(s!, follows) : ref === 'new' ? null : ref;
     // Keep the supplied task/chat title verbatim, including the user's language; existing titles stay untouched.
     const r = known ? request(known) : createRequest(projectId, { title });
+    // A charter given with the work sets up a new Request (or one that has none yet); an existing charter is not replaced.
+    if (charter && (!known || !hasCharter(r))) writeCharter(r, charter);
     if (r.status === 'closed') reopenRequest(r.id);
     if (s && s.requestId !== r.id) updateSession(s.id, { requestId: r.id });
     return r.id;
@@ -181,10 +197,24 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           void orchestrator.resume(projectId, sessionId); done.push('resumed'); break;
         }
         case 'stop': orchestrator.stop(projectId, sessionId); done.push('stopped'); break;
+        case 'plan_request': {
+          session();
+          const r = request(a.request), t = planRequest(projectId, r.id, sessionId);
+          done.push(`${shortId(t)} plans R${r.seq} as lead`);
+          void orchestrator.tick();
+          break;
+        }
+        case 'resume_request': {
+          const r = request(a.request);
+          resumeLead(r.id);
+          done.push(`resumed R${r.seq}`);
+          void orchestrator.tick();
+          break;
+        }
         case 'add_task': {
           validateTaskAttachments(sessionId, attachedIds(a));
           const follows = followIds(a.follows);
-          const requestId = workRequest(a.request, a.title, follows);
+          const requestId = workRequest(a.request, a.title, follows, a.charter);
           const status = mustProject(projectId).status;
           // The pipeline is paused / stopped / not started: the task is part of this chat request. It runs now (with its
           // review, fixes and merge) and the rest of the pipeline stays as it is. It can only wait for finished work or
@@ -209,7 +239,7 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           const pin = a.account ? accountRef(a.account) : null;
           // Reusing the last agent's conversation (soloLane) is not "follows": only an explicit follows links the tasks.
           const follows = followIds(a.follows);
-          const requestId = workRequest(a.request, a.title, follows);
+          const requestId = workRequest(a.request, a.title, follows, a.charter);
           const fork = a.fresh ? null : coordinatorFork(projectId, sessionId, turn);
           const forkOk = fork && (!pin || pin === fork.cliAccountId);
           const lane = a.fresh || forkOk ? null : soloLane(projectId, sessionId);
@@ -229,6 +259,15 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           break;
         }
         case 'send_message': { const t = task(a.task_id); const copied = copyTaskAttachments(sessionId, attachedIds(a), t.id); orchestrator.sendMessage(t.id, [a.text, attachmentNote(copied)].filter(Boolean).join('\n')); done.push(`message for ${shortId(t)} queued`); break; }
+        case 'set_request_charter': {
+          const r = request(a.request);
+          const out = writeCharter(r, a, !!a.force);
+          done.push(out ? `charter of R${r.seq} set` : `charter of R${r.seq} kept: the user wrote it (set "force": true only when the user asks to change it)`);
+          break;
+        }
+        case 'verify_request': { const r = request(a.request); orchestrator.verifyRequest(r.id); done.push(`verifying R${r.seq}`); break; }
+        case 'accept_request': { const r = request(a.request); orchestrator.acceptRequest(r.id); done.push(`accepted R${r.seq}`); break; }
+        case 'reject_request': { const r = request(a.request); orchestrator.rejectRequest(r.id, a.feedback); done.push(`returned R${r.seq} for rework`); break; }
         case 'close_request': { const r = request(a.request); closeRequest(r.id); done.push(`closed R${r.seq}`); break; }
         case 'reopen_request': { const r = request(a.request); reopenRequest(r.id); done.push(`reopened R${r.seq}`); break; }
         case 'move_task': {

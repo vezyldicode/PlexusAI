@@ -142,7 +142,7 @@ export interface Project {
   createdAt: string;
 }
 
-export type TaskKind = 'ingest' | 'architect' | 'plan' | 'build' | 'fix' | 'review' | 'integrate' | 'qa' | 'evaluate' | 'compact' | 'solo' | 'custom'
+export type TaskKind = 'ingest' | 'architect' | 'plan' | 'checkpoint' | 'build' | 'fix' | 'review' | 'integrate' | 'qa' | 'evaluate' | 'compact' | 'solo' | 'custom'
   /** Work the coordinator did itself (edited the project folder or merged its worktree): recorded as a finished task. */
   | 'coordinator';
 /** `blocked`: the agent said it cannot go on without the user (an answer, a decision, a change of input); never retried by itself. */
@@ -154,9 +154,35 @@ export interface Request {
   seq: number;
   title: string;
   status: 'open' | 'closed';
+  stage: RequestStage;
+  /** Charter: the end result this Request must reach, instructions for its agents, and verifiable done-when criteria. */
+  objective: string;
+  brief: string;
+  doneWhen: string[];
+  /** Who wrote the charter last: the user (the coordinator then leaves it alone) or the coordinator; null = none yet. */
+  charterBy: 'user' | 'coordinator' | null;
+  /** When the charter last changed (a resumed agent gets it again only after that). */
+  charterAt: string | null;
   createdAt: string;
   updatedAt: string;
   closedAt: string | null;
+}
+
+export type RequestCharter = { objective?: string; brief?: string; doneWhen?: string[] };
+export type RequestStage = 'open' | 'ready' | 'verifying' | 'awaiting' | 'accepted' | 'rework' | null;
+export type ReviewVerdict = 'accepted' | 'rejected' | 'closed_unverified';
+export type RequestReviewCriterion = NonNullable<AgentResult['evaluation']>['criteria'][number] & { text: string };
+export interface RequestReview {
+  id: number;
+  requestId: string;
+  round: number;
+  taskId: string;
+  criteria: RequestReviewCriterion[];
+  report: string;
+  verdict: ReviewVerdict | null;
+  feedback: string | null;
+  createdAt: string;
+  decidedAt: string | null;
 }
 
 export interface Task {
@@ -389,6 +415,7 @@ export const FollowUpTaskSchema = z.object({
   description: z.string().default(''),
   role: z.string().default('implementer'),
   depends_on: z.array(z.string()).default([]),
+  follows: z.array(z.string()).optional(),
   acceptance: z.array(z.string()).default([]),
   paths: z.array(z.string()).default([]),
   ac_ids: z.array(z.string()).default([]),
@@ -426,6 +453,14 @@ export const AgentResultSchema = z.object({
   codemap: z.string().optional(),
   // planner
   tasks: z.array(FollowUpTaskSchema).optional(),
+  lead: z.object({
+    decision: z.enum(['continue', 'adjust', 'escalate']),
+    update_tasks: z.array(z.object({ id: z.string(), description: z.string() })).optional(),
+    cancel_tasks: z.array(z.string()).optional(),
+    add_tasks: z.array(FollowUpTaskSchema).optional(),
+    messages: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
+    reason: z.string(),
+  }).optional(),
   // reviewer
   review: z.object({ verdict: z.enum(['approve', 'changes_requested']), comments: z.array(z.string()).default([]) }).optional(),
   // evaluator
@@ -443,16 +478,25 @@ export type AgentResult = z.infer<typeof AgentResultSchema>;
 
 // ---------------- Coordinator contract ----------------
 
-const requestWorkFields = { request: z.string().optional(), follows: z.union([z.string(), z.array(z.string())]).optional() };
+/** A Request charter as the coordinator writes it (done_when: 2-5 verifiable criteria). */
+const CharterSchema = z.object({ objective: z.string(), brief: z.string().optional(), done_when: z.array(z.string()).optional() });
+/** `charter` applies only when the action creates a new Request ("request": "new" or none to join). */
+const requestWorkFields = { request: z.string().optional(), follows: z.union([z.string(), z.array(z.string())]).optional(), charter: CharterSchema.optional() };
 
 export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('pause') }),
   z.object({ type: z.literal('resume') }),
   z.object({ type: z.literal('stop') }),
+  z.object({ type: z.literal('plan_request'), request: z.string() }),
+  z.object({ type: z.literal('resume_request'), request: z.string() }),
   z.object({ type: z.literal('add_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), role: z.string().default('implementer'), depends_on: z.array(z.string()).default([]), priority: z.number().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
   // `fresh`: start a new agent even when the last single agent could continue (its conversation is small and recent).
   z.object({ type: z.literal('solo_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), account: z.string().optional(), fresh: z.boolean().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('set_request_charter'), request: z.string(), ...CharterSchema.shape, force: z.boolean().optional() }),
   z.object({ type: z.literal('close_request'), request: z.string() }),
+  z.object({ type: z.literal('verify_request'), request: z.string() }),
+  z.object({ type: z.literal('accept_request'), request: z.string() }),
+  z.object({ type: z.literal('reject_request'), request: z.string(), feedback: z.string().refine(s => !!s.trim(), 'feedback is required') }),
   z.object({ type: z.literal('reopen_request'), request: z.string() }),
   z.object({ type: z.literal('move_task'), task_id: z.string(), request: z.string() }),
   z.object({ type: z.literal('set_session_request'), request: z.string() }),

@@ -18,6 +18,12 @@
     "instructions": "You are the Architect of a team build. Based on the brief, docs and acceptance criteria:\n- Choose the tech stack (respect anything the docs require) and record each significant choice in `decisions`.\n- Write a short `ARCHITECTURE.md` at the repo root: components, directory layout, data model, interfaces between modules,\n  how to build/run/test. Document only what implementers need.\n- Create the project skeleton: package/build files, directory structure, a minimal entry point, test runner setup and one\n  passing smoke test, so implementers can work in parallel without conflicts.\n- Plan the implementation in the same session and return it in `tasks` (there is no separate planner step):\n  each task has `key`, `title`, `description` (files/modules, behaviour, tests to add), `role` (\"implementer\"),\n  `depends_on` (keys), `acceptance`, `paths` (files/dirs it changes; overlapping tasks never run together) and `ac_ids`.\n  Prefer FEW, substantial tasks (one coherent feature slice each, tests included): every task is a hand-off that\n  re-reads the context. Split only where parts are truly independent and can run in parallel. Cover every criterion.\n  Do not add review/QA/merge tasks; Plexus adds what is needed.\n- Commit your work."
   },
   {
+    "name": "lead",
+    "description": "Plans one Request and checks alignment after merged tasks",
+    "providers": ["claude", "codex"], "models": {"claude": "opus"}, "skills": [], "writesCode": false, "maxRuntimeMin": 30,
+    "instructions": "You lead one Request. Plan its tasks from the charter (objective, brief, done_when D1..Dn), the project goal, brief, decisions and codemap. Keep each task small, give paths so parallel writers do not collide, and say which D items it serves in ac_ids. Return tasks for initial planning. At checkpoints compare the merged result and pending tasks with the charter and project goal; return lead.decision continue, adjust or escalate with a reason. Adjust only your Request: update or cancel pending tasks that have never started, add tasks, or message running agents. Never edit the charter, accept or close the Request, or touch another Request. Escalate when the charter conflicts with the project goal or a decision only the user can make. Do not write code."
+  },
+  {
     "name": "planner",
     "description": "Splits the work into a dependency graph of small tasks",
     "providers": ["claude", "codex"], "models": {"claude": "opus"}, "skills": [], "writesCode": false, "maxRuntimeMin": 30,

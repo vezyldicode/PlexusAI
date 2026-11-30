@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Eye, EyeOff, Maximize2, MessageSquare, MessageSquarePlus, Minus, Plus } from 'lucide-react';
+import { ChevronRight, Eye, EyeOff, Maximize2, MessageSquare, MessageSquarePlus, Minus, Plus, Target } from 'lucide-react';
 import { api, timeAgo } from '../api.ts';
 import type { LogLine, ProjectDetail } from '../store.ts';
 import type { Account, ChatSession, Provider, Request, Role, Task } from '../types.ts';
@@ -8,6 +8,7 @@ import { COORD_H, COORD_W, COORDINATOR, layout, NODE_H, NODE_W, originOf, type N
 import { EffortSelect, ModelDatalist, shownModel, useModels } from '../models.tsx';
 import { modelLabel } from '../settings.tsx';
 import { requestDrop } from './drop.ts';
+import { CharterPanel } from './CharterPanel.tsx';
 
 interface Props {
   detail: ProjectDetail;
@@ -108,6 +109,7 @@ export function NetworkView({ detail, requests, sessions, onSession, reloadSessi
     const el = box.current;
     if (!el) return;
     const wheel = (e: WheelEvent) => {
+      if (e.target instanceof Element && e.target.closest('.lane-charter')) return;
       e.preventDefault();
       const r = el.getBoundingClientRect();
       const px = e.clientX - r.left, py = e.clientY - r.top;
@@ -157,13 +159,6 @@ export function NetworkView({ detail, requests, sessions, onSession, reloadSessi
 
       <div className="net-world" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
         <svg className="net-edges" width={g.width + 64} height={g.height + 64} aria-hidden>
-          <defs>
-            {(['dep', 'follows'] as const).map(k => (
-              <marker key={k} id={`arrow-${k}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto">
-                <path className={`arrow-${k}`} d="M0,0 L8,4 L0,8 z" />
-              </marker>
-            ))}
-          </defs>
           {g.lanes.map(l => <rect key={l.id} className={`lane-bg ${l.running ? 'live' : ''}`} x={l.x - 12} y={l.y - 4} width={l.w + 24} height={l.h + 16} rx={14} />)}
           {g.edges.map(e => (
             <g key={e.id} className={`edge e-${e.kind} ${e.live ? 'live' : ''} ${active === e.to || active === e.from ? 'sel' : ''}`}>
@@ -181,7 +176,7 @@ export function NetworkView({ detail, requests, sessions, onSession, reloadSessi
           style={{ left: l.x - 12, top: l.y - 4, width: l.w + 24, height: l.h + 16, pointerEvents: dragged ? 'auto' : 'none' }} {...laneDrag(l.id, l.requestId)} />)}
 
         {g.lanes.map(l => (
-          <div key={l.id} className={`lane-title ${sessionMenu === l.id ? 'menu-open' : ''} ${overLane === l.id ? 'target' : ''}`} style={{ left: l.x, top: l.y, width: l.w }} {...laneDrag(l.id, l.requestId)}
+          <div key={l.id} className={`lane-title ${sessionMenu === l.id || sessionMenu === `charter:${l.id}` ? 'menu-open' : ''} ${overLane === l.id ? 'target' : ''}`} style={{ left: l.x, top: l.y, width: l.w }} {...laneDrag(l.id, l.requestId)}
             onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setSessionMenu(null); }}
             onKeyDown={e => { if (e.key === 'Escape') { setSessionMenu(null); e.currentTarget.querySelector<HTMLButtonElement>('.lane-chats-toggle')?.focus(); } }}>
             {l.requestId ? <button className="lane-name lane-toggle" title={l.title} aria-expanded={!l.collapsed} onClick={() => setCollapsedRequests(prev => {
@@ -190,12 +185,20 @@ export function NetworkView({ detail, requests, sessions, onSession, reloadSessi
               return next;
             })}><Ic i={ChevronRight} size={14} /><span>{l.title}</span></button> : <><span className="lane-name">{l.title}</span><span className="lane-meta num">{l.done}/{l.total}</span></>}
             {l.requestId && <>
+              {l.stageLabel && <span className="lane-stage" title={l.stageLabel}>{l.stageLabel}</span>}
               <span className="lane-actions">
+                <button className={`icon-btn ${requests.find(r => r.id === l.requestId)?.objective ? '' : 'faint'}`} title="Request charter: objective and instructions" aria-label={`Charter of ${l.title}`}
+                  aria-expanded={sessionMenu === `charter:${l.id}`} aria-controls={`charter-${l.id}`}
+                  onClick={() => setSessionMenu(id => id === `charter:${l.id}` ? null : `charter:${l.id}`)}><Ic i={Target} size={14} /></button>
                 <button className="icon-btn lane-chats-toggle" title="Chats for this Request" aria-label={`Chats for ${l.title}`} aria-expanded={sessionMenu === l.id} aria-controls={`chats-${l.id}`}
                   onClick={() => setSessionMenu(id => id === l.id ? null : l.id)}><Ic i={MessageSquare} size={14} /></button>
                 <button className="icon-btn" title="New chat for this Request" aria-label={`New chat for ${l.title}`} disabled={!!creatingChat}
                   onClick={() => void newChat(l.requestId!)}><Ic i={MessageSquarePlus} size={14} /></button>
               </span>
+              {sessionMenu === `charter:${l.id}` && (() => {
+                const r = requests.find(x => x.id === l.requestId);
+                return r && <CharterPanel key={r.charterAt ?? 'none'} request={r} id={`charter-${l.id}`} onError={onError} onSaved={() => { setSessionMenu(null); reload(); }} />;
+              })()}
               {sessionMenu === l.id && <div className="lane-session-menu" id={`chats-${l.id}`}>
                 {(() => {
                   const related = sessions.filter(s => s.requestId === l.requestId || detail.tasks.some(t => t.requestId === l.requestId && t.originSessionId === s.id));
@@ -309,10 +312,7 @@ export function NetworkView({ detail, requests, sessions, onSession, reloadSessi
 
       <div className="net-legend">
         <span><Dot state="running" /> Running</span><span><Dot state="pending" /> Queued</span><span><Dot state="in_review" /> In review</span>
-        <span><Dot state="done" /> Done</span><span><Dot state="blocked" /> Blocked</span><span><Dot state="failed" /> Failed</span>
-        <span className="lg-edge"><svg width="24" height="8" aria-hidden><path className="lg-dep" d="M0 4 H18" /><path className="arrow-dep" d="M17,0 L24,4 L17,8 z" /></svg> Depends on</span>
-        <span className="lg-edge"><svg width="24" height="8" aria-hidden><path className="lg-follows" d="M0 4 H18" /><path className="arrow-follows" d="M17,0 L24,4 L17,8 z" /></svg> Builds on</span>
-      </div>
+        <span><Dot state="done" /> Done</span><span><Dot state="blocked" /> Blocked</span><span><Dot state="failed" /> Failed</span>      </div>
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import type { Request, Task } from '../types.ts';
+import { requestStageLabel } from './acceptance.ts';
 
 /**
  * Lays the agent network out as lanes, left to right:
@@ -30,14 +31,14 @@ export const originOf = (t: Task): 'plan' | 'chat' | 'coordinator' => (t.kind ==
 
 export interface NodeBox { id: string; x: number; y: number; task: Task }
 export interface Edge { id: string; from: string; to: string; kind: 'assign' | 'parent' | 'dep' | 'flow' | 'follows'; live: boolean; d: string }
-export interface Lane { id: string; title: string; x: number; y: number; w: number; h: number; done: number; total: number; finished: boolean; running: number; requestId?: string; collapsed: boolean }
+export interface Lane { id: string; title: string; x: number; y: number; w: number; h: number; done: number; total: number; finished: boolean; running: number; requestId?: string; stageLabel?: string | null; collapsed: boolean }
 export interface Graph { nodes: NodeBox[]; edges: Edge[]; lanes: Lane[]; coord: { x: number; y: number }; width: number; height: number; hiddenLanes: number }
 
 export const COORDINATOR = 'coordinator';
 
-/** Header controls occupy 80px; expanded blocks follow only the task columns. */
-export const requestLaneWidth = (collapsed: boolean, columns: number, titleWidth: number): number =>
-  collapsed ? Math.ceil(titleWidth) + 80 : (Math.max(1, columns) - 1) * COL + NODE_W;
+/** Reserve the chevron, gaps and three header controls; expanded blocks follow only the task columns. */
+export const requestLaneWidth = (collapsed: boolean, columns: number, titleWidth: number, badgeWidth = 0): number =>
+  collapsed ? Math.ceil(titleWidth) + 108 + (badgeWidth ? Math.ceil(badgeWidth) + 20 : 0) : (Math.max(1, columns) - 1) * COL + NODE_W;
 
 export function layout(tasks: Task[], showFinished: boolean, requests: Request[] = [], collapsedRequests: ReadonlyMap<string, boolean> = new Map(), measureTitle: (title: string) => number = title => [...title].length * 8): Graph {
   const byId = new Map(tasks.map(t => [t.id, t]));
@@ -99,14 +100,15 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     const list = laneTasks.get(key)!;
     const requestId = key.startsWith('request:') ? key.slice(8) : undefined;
     const request = requestId ? requestsById.get(requestId) : undefined;
+    const stageLabel = requestStageLabel(request?.stage ?? null);
     const done = list.filter(t => FINISHED.has(t.status)).length;
     const finished = list.length > 0 && key !== 'pipeline' && !(key === CHAT && hasAssignedChat) && (request?.status === 'closed' || done === list.length);
     if (finished && !showFinished) { hiddenLanes++; continue; }
     const title = requestId ? `R${request?.seq ?? '?'} ${request?.title ?? requestId}` : key === 'pipeline' ? 'Pipeline' : key === CHAT ? 'From chat' : `T${list[0].seq} ${list[0].title}`;
     const collapsed = !!requestId && (collapsedRequests.get(requestId) ?? finished);
     if (collapsed) {
-      const w = requestLaneWidth(true, 0, measureTitle(title));
-      lanes.push({ id: key, requestId, title, x: LEFT, y, w, h: LANE_LABEL, done, total: list.length, finished, running: list.filter(t => t.status === 'running').length, collapsed });
+      const w = requestLaneWidth(true, 0, measureTitle(title), stageLabel ? measureTitle(stageLabel) : 0);
+      lanes.push({ id: key, requestId, stageLabel, title, x: LEFT, y, w, h: LANE_LABEL, done, total: list.length, finished, running: list.filter(t => t.status === 'running').length, collapsed });
       maxX = Math.max(maxX, LEFT + w);
       y += LANE_LABEL + LANE_GAP;
       continue;
@@ -131,7 +133,7 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     }
     const colCount = Math.max(key === CHAT ? CHAT_COLS : 1, ...[...cols.keys()].map(c => c + 1));
     lanes.push({
-      id: key, requestId, collapsed, title,
+      id: key, requestId, stageLabel, collapsed, title,
       x: LEFT, y, w: requestId ? requestLaneWidth(false, colCount, 0) : (colCount - 1) * COL + NODE_W, h: LANE_LABEL + (rows - 1) * ROW + NODE_H,
       done, total: list.length, finished, running: list.filter(t => t.status === 'running').length,
     });
@@ -153,6 +155,17 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     edges.push({ id: `${kind}:${from}>${to}`, from, to, kind, live, d: curve(a.x + a.w, a.y + a.h / 2, b.x, b.y + NODE_H / 2) });
   };
   const visible = (id: string) => pos.has(id);
+  const preds = (t: Task) => [...new Set([t.parentId, ...t.follows, ...t.deps])].filter((id): id is string => !!id && id !== t.id && visible(id));
+  /** Whether `target` is an earlier task of `from`, directly or through a chain of visible tasks. */
+  const reaches = (from: string, target: string, seen = new Set<string>()): boolean => {
+    if (from === target) return true;
+    if (seen.has(from)) return false;
+    seen.add(from);
+    const t = byId.get(from);
+    return !!t && preds(t).some(p => reaches(p, target, seen));
+  };
+  // A link the chain already implies (T43→T47 when T47 builds on T46, which builds on T45 → T43) would run under the cards.
+  const implied = (t: Task, from: string) => preds(t).some(p => p !== from && reaches(p, from));
   let prevPipe: string | null = null;
   for (const t of pipelineRoots) {
     if (!visible(t.id)) continue;
@@ -166,12 +179,12 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     // Chat work has one coordinator entry per chain, even when its predecessor is hidden.
     else if (laneOf.get(t.id) !== 'pipeline' && (originOf(t) === 'plan' || !hasPredecessor)) add(COORDINATOR, t.id, 'assign');
     for (const d of t.deps) {
-      if (!visible(d)) continue;
+      if (!visible(d) || implied(t, d)) continue;
       if (laneOf.get(d) === 'pipeline' && laneOf.get(t.id) === 'pipeline') continue; // already drawn as flow
       add(d, t.id, 'dep');
     }
-    // One "builds on" edge per earlier task; a parent or dependency edge already says more.
-    for (const f of new Set(t.follows)) if (f !== t.id && f !== t.parentId && !t.deps.includes(f) && visible(f)) add(f, t.id, 'follows');
+    // One "builds on" edge per earlier task the chain doesn't already imply; a parent or dependency edge already says more.
+    for (const f of new Set(t.follows)) if (f !== t.id && f !== t.parentId && !t.deps.includes(f) && visible(f) && !implied(t, f)) add(f, t.id, 'follows');
   }
   // Running agents report back to the coordinator; draw their edges last so the signal sits on top.
   edges.sort((a, b) => Number(a.live) - Number(b.live) || order(a.kind) - order(b.kind));

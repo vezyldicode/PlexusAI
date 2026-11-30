@@ -5,7 +5,6 @@
   --ink-rgb: 237, 237, 237;
   --accent-rgb: 95, 207, 168;
   --warn-rgb: 214, 162, 74;
-  --link-rgb: 160, 140, 235;
   --bad-rgb: 229, 72, 77;
   --primary-hover: #ffffff;
   --highlight: rgba(255, 255, 255, 0.04);
@@ -57,7 +56,6 @@
   --accent-rgb: 23, 109, 79;
   --accent: #176d4f;
   --warn-rgb: 132, 88, 18;
-  --link-rgb: 98, 70, 180;
   --warn: #845812;
   --bad-rgb: 179, 41, 47;
   --bad: #b3292f;
@@ -295,20 +293,16 @@ body.resizing .net { pointer-events: none; }
 .lane-drop.target { border-color: var(--accent); background: rgba(var(--accent-rgb), 0.08); }
 .lane-title.target .lane-name { color: var(--accent); }
 .edge path { fill: none; stroke: rgba(var(--ink-rgb), 0.16); stroke-width: 1.25; transition: stroke var(--fast) var(--ease); }
-/* Line colour says what the link means; a running task shows only on its card and the moving signal. */
-.edge.e-dep path { stroke: rgba(var(--ink-rgb), 0.3); marker-end: url(#arrow-dep); }
+/* Every link is the same plain line; coordinator assignments are fainter. A running task shows only on its card and the moving signal. */
 .edge.e-assign path { stroke: rgba(var(--ink-rgb), 0.1); }
-.edge.e-follows path { stroke: rgba(var(--link-rgb), 0.6); stroke-width: 1.5; stroke-dasharray: 6 4; marker-end: url(#arrow-follows); }
 .edge.sel path { stroke: rgba(var(--ink-rgb), 0.45); }
-.edge.e-dep.sel path { stroke: rgba(var(--ink-rgb), 0.6); }
-.edge.e-follows.sel path { stroke: rgb(var(--link-rgb)); }
-.arrow-dep { fill: rgba(var(--ink-rgb), 0.45); }
-.arrow-follows { fill: rgb(var(--link-rgb)); }
 .signal { fill: var(--accent); }
 
 .lane-title { position: absolute; display: flex; align-items: center; gap: 8px; height: 24px; font-size: 12px; white-space: nowrap; cursor: default; }
 .lane-name { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; }
 .lane-meta { color: var(--muted); }
+.lane-stage { flex-shrink: 0; padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; line-height: 18px; color: var(--text-2); }
+.lane-toggle[aria-expanded="true"] + .lane-stage { max-width: calc(100% - 130px); overflow: hidden; text-overflow: ellipsis; }
 .lane-toggle { display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex: 1; min-width: 0; height: 24px; padding: 0; border: 0; background: none; box-shadow: none; color: var(--text-2); font: inherit; text-align: left; white-space: nowrap; cursor: pointer; }
 .lane-toggle > span { overflow: hidden; text-overflow: ellipsis; }
 .lane-toggle > svg { flex-shrink: 0; }
@@ -322,6 +316,20 @@ body.resizing .net { pointer-events: none; }
 .lane-session-menu button { display: block; flex-shrink: 0; padding: 6px 8px; border: 0; background: none; box-shadow: none; text-align: left; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lane-session-menu button:hover { background: var(--raised); }
 .lane-session-menu > span { padding: 6px 8px; color: var(--muted); }
+.lane-actions .icon-btn.faint { opacity: 0.55; }
+.lane-charter { position: absolute; top: 28px; right: 0; display: flex; flex-direction: column; gap: 8px; width: 320px; max-height: 65vh; overflow-y: auto; white-space: normal; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); cursor: default; }
+.lane-charter-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.lane-charter label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.lane-charter textarea { font-size: 12px; color: var(--text); }
+.lane-charter-foot { display: flex; justify-content: flex-end; }
+.request-acceptance { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; font-size: 12px; line-height: 18px; }
+.acceptance-actions { display: flex; gap: 8px; }
+.request-acceptance form { display: flex; flex-direction: column; gap: 8px; }
+.acceptance-review { border-top: 1px solid var(--line); padding-top: 8px; }
+.acceptance-review summary { cursor: pointer; color: var(--text-2); }
+.acceptance-criteria { padding-left: 16px; }
+.acceptance-criteria li + li { margin-top: 8px; }
+.acceptance-feedback { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .node {
   position: absolute; display: flex; flex-direction: column; justify-content: center; gap: 4px; align-items: stretch;
@@ -381,9 +389,6 @@ body.resizing .net { pointer-events: none; }
 .tool-sep { width: 1px; height: 16px; background: var(--line-strong); margin: 0 4px; }
 .net-legend { position: absolute; left: 24px; bottom: 16px; display: flex; gap: 16px; font-size: 12px; color: var(--muted); pointer-events: none; }
 .net-legend span { display: inline-flex; align-items: center; gap: 8px; }
-.lg-dep, .lg-follows { fill: none; stroke-width: 1.5; }
-.lg-dep { stroke: rgba(var(--ink-rgb), 0.45); }
-.lg-follows { stroke: rgb(var(--link-rgb)); stroke-dasharray: 4 3; }
 .net-hint { position: absolute; left: 50%; top: 50%; transform: translate(-50%, 48px); color: var(--muted); font-size: 13px; pointer-events: none; }
 
 /* ---------------------------------------------------------------- chat panel */

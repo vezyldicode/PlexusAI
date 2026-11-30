@@ -93,6 +93,21 @@ const MIGRATIONS: string[] = [
    ALTER TABLE tasks ADD COLUMN request_id TEXT;
    ALTER TABLE tasks ADD COLUMN follows TEXT;
    ALTER TABLE chat_sessions ADD COLUMN request_id TEXT;`,
+  // A Request's charter: its end result, instructions and done-when criteria (JSON array), and who wrote it last.
+  `ALTER TABLE requests ADD COLUMN objective TEXT;
+   ALTER TABLE requests ADD COLUMN brief TEXT;
+   ALTER TABLE requests ADD COLUMN done_when TEXT;
+   ALTER TABLE requests ADD COLUMN charter_by TEXT;
+   ALTER TABLE requests ADD COLUMN charter_at TEXT;`,
+  `ALTER TABLE requests ADD COLUMN stage TEXT CHECK (stage IN ('open','ready','verifying','awaiting','accepted','rework'));
+   CREATE TABLE request_reviews (
+     id INTEGER PRIMARY KEY, request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+     round INTEGER NOT NULL, task_id TEXT NOT NULL UNIQUE, criteria TEXT NOT NULL, report TEXT NOT NULL,
+     verdict TEXT CHECK (verdict IN ('accepted','rejected','closed_unverified')), feedback TEXT,
+     created_at TEXT NOT NULL, decided_at TEXT, UNIQUE(request_id, round));`,
+  `CREATE TABLE request_leads (
+     request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
+     seen TEXT NOT NULL DEFAULT '[]', held TEXT);`,
 ];
 
 export function getDb(): DatabaseSync {
