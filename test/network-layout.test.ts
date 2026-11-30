@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { layout, NODE_W, requestLaneWidth } from '../ui/src/network/layout.ts';
+import { layout, COORD_W, COORD_H, NODE_W, NODE_H, requestLaneWidth } from '../ui/src/network/layout.ts';
 import { requestDrop } from '../ui/src/network/drop.ts';
 import type { Request, Task } from '../src/shared/types.ts';
 
@@ -62,12 +62,37 @@ test('Plexus upkeep tasks share one Maintenance lane after every other lane', ()
   assert.equal(upkeep.edges.some(e => e.kind === 'flow'), false);
 });
 
+test('From chat and Maintenance stack entirely left of the coordinator and main lanes', () => {
+  const tasks = [
+    task(1, { adhoc: false, kind: 'architect' }),
+    task(2, { adhoc: false }),
+    task(3, { requestId: 'r1' }),
+    task(4, { follows: ['p-T3'] }), task(5), task(6, { adhoc: false, kind: 'compact', follows: ['p-T4'] }),
+  ];
+  const graph = layout(tasks, true, [request(1)]);
+  const chat = graph.lanes.find(l => l.id === 'chat')!;
+  const maintenance = graph.lanes.find(l => l.id === 'maintenance')!;
+  const main = graph.lanes.filter(l => l.id !== 'chat' && l.id !== 'maintenance');
+  assert.equal(chat.x, maintenance.x);
+  assert.ok(chat.x + chat.w + 12 < graph.coord.x);
+  assert.ok(maintenance.x + maintenance.w + 12 < graph.coord.x);
+  assert.ok(maintenance.y >= chat.y + chat.h);
+  assert.ok(main.every(l => l.x - 12 > graph.coord.x + COORD_W));
+  assert.ok(graph.nodes.every(n => n.x >= 0 && n.y >= 0 && n.x + NODE_W <= graph.width && n.y + NODE_H <= graph.height));
+  assert.ok(graph.lanes.every(l => l.x - 12 >= 0 && l.y - 4 >= 0 && l.x + l.w + 12 <= graph.width && l.y + l.h + 12 <= graph.height));
+  assert.ok(graph.coord.x + COORD_W <= graph.width && graph.coord.y + COORD_H <= graph.height);
+  assert.equal(graph.edges.some(e => e.from === 'coordinator' && ['p-T4', 'p-T5', 'p-T6'].includes(e.to)), false);
+  assert.ok(graph.edges.some(e => e.from === 'coordinator' && e.to === 'p-T3'));
+  assert.ok(graph.edges.some(e => e.kind === 'follows' && e.from === 'p-T3' && e.to === 'p-T4'));
+  assert.ok(graph.edges.some(e => e.kind === 'follows' && e.from === 'p-T4' && e.to === 'p-T6'));
+});
+
 test('follows draws one edge per earlier task; reusing a conversation (laneFrom) draws none', () => {
   const tasks = [task(18), task(19, { follows: ['p-T18'] }), task(20, { laneFrom: 'p-T19' }), task(21, { follows: ['p-T18', 'p-T20', 'p-T18'] })];
   const graph = layout(tasks, true);
   const edges = graph.edges.filter(e => e.kind === 'follows');
   assert.deepEqual(edges.map(e => [e.from, e.to]), [['p-T18', 'p-T19'], ['p-T18', 'p-T21'], ['p-T20', 'p-T21']]);
-  assert.ok(graph.edges.some(e => e.kind === 'assign' && e.to === 'p-T20'), 'a lane continuation without follows is a chain root');
+  assert.equal(graph.edges.some(e => e.kind === 'assign'), false, 'From chat has no coordinator assignments');
 });
 
 test('links the chain already implies are not drawn, so no edge runs under the cards', () => {
@@ -87,7 +112,7 @@ test('links the chain already implies are not drawn, so no edge runs under the c
   ], 'only adjacent links remain, and a cycle still terminates');
 });
 
-test('coordinator connects only to chat chain roots, including finished and independent roots', () => {
+test('coordinator connects to Request chain roots, but not From chat roots', () => {
   for (const requestId of [null, 'r1']) {
     const tasks = [
       task(1, { requestId, status: 'done' }),
@@ -98,7 +123,7 @@ test('coordinator connects only to chat chain roots, including finished and inde
       task(6, { requestId }),
     ];
     const graph = layout(tasks, true, [request(1)]);
-    assert.deepEqual(graph.edges.filter(e => e.kind === 'assign').map(e => e.to), ['p-T1', 'p-T6']);
+    assert.deepEqual(graph.edges.filter(e => e.kind === 'assign').map(e => e.to), requestId ? ['p-T1', 'p-T6'] : []);
     assert.deepEqual(graph.edges.filter(e => e.kind !== 'assign').map(e => [e.kind, e.from, e.to]).sort(), [
       ['follows', 'p-T1', 'p-T2'], ['follows', 'p-T2', 'p-T3'],
       ['parent', 'p-T2', 'p-T4'], ['dep', 'p-T2', 'p-T5'],

@@ -2,13 +2,12 @@ import type { Request, Task } from '../types.ts';
 import { requestStageDot, type StageDot } from './acceptance.ts';
 
 /**
- * Lays the agent network out as lanes, left to right:
- *  - the coordinator (main agent) on the far left,
+ * Lays the agent network out in three columns:
+ *  - From chat and Maintenance stacked on the left, then the coordinator (main agent),
  *  - one "Pipeline" lane for the phase tasks (analyse → architect → plan → QA → evaluate),
  *  - one lane per feature: a root build task followed by its review / fix / integrate children,
- *  - one lane per Request, newest first, then a "From chat" lane for work without a Request,
- *    laid out as a grid because those tasks don't depend on each other,
- *  - last, one "Maintenance" lane for Plexus's own upkeep (compacting the decision log, checking the docs).
+ *  - one lane per Request, newest first, on the right.
+ * From chat and Maintenance use two-column grids for independent tasks.
  * Positions are deterministic so nodes don't jump around while Plexus runs.
  */
 
@@ -20,7 +19,6 @@ const COL = 256;          // node width + horizontal gap
 const ROW = 92;           // node height + vertical gap inside a lane
 const LANE_LABEL = 28;    // lane title above its nodes
 const LANE_GAP = 32;      // space between lanes
-const LEFT = COORD_W + 96; // first task column starts after the coordinator
 
 const PIPELINE_KINDS = new Set(['ingest', 'architect', 'plan', 'qa', 'evaluate']);
 const FINISHED = new Set(['done', 'cancelled']);
@@ -28,6 +26,9 @@ const CHAT = 'chat';
 const CHAT_COLS = 2; // as wide as the pipeline lane
 const MAINTENANCE = 'maintenance';
 const GRID = new Set([CHAT, MAINTENANCE]);
+const SIDE_W = (CHAT_COLS - 1) * COL + NODE_W;
+const COORD_LEFT = 12 + SIDE_W + 96;
+const MAIN_LEFT = COORD_LEFT + COORD_W + 96;
 const STAGE_DOT = 14; // 8px dot + 6px gap before a Request title
 
 /** Where a task came from: the planned pipeline, the coordinator chat, or the coordinator's own edit. */
@@ -102,11 +103,15 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
   const nodes: NodeBox[] = [];
   const lanes: Lane[] = [];
   const pos = new Map<string, NodeBox>();
-  let y = 0;
-  let maxX = LEFT + NODE_W;
+  let mainY = 4;
+  let sideY = 4;
+  let maxX = COORD_LEFT + COORD_W;
   let hiddenLanes = 0;
 
   for (const key of laneOrder) {
+    const side = GRID.has(key);
+    const x = side ? 12 : MAIN_LEFT;
+    const y = side ? sideY : mainY;
     const list = laneTasks.get(key)!;
     const requestId = key.startsWith('request:') ? key.slice(8) : undefined;
     const request = requestId ? requestsById.get(requestId) : undefined;
@@ -118,9 +123,10 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     const collapsed = !!requestId && (collapsedRequests.get(requestId) ?? finished);
     if (collapsed) {
       const w = requestLaneWidth(true, 0, measureTitle(title));
-      lanes.push({ id: key, requestId, stage, title, x: LEFT, y, w, h: LANE_LABEL, done, total: list.length, finished, running: list.filter(t => t.status === 'running').length, collapsed });
-      maxX = Math.max(maxX, LEFT + w);
-      y += LANE_LABEL + LANE_GAP;
+      lanes.push({ id: key, requestId, stage, title, x, y, w, h: LANE_LABEL, done, total: list.length, finished, running: list.filter(t => t.status === 'running').length, collapsed });
+      maxX = Math.max(maxX, x + w + 12);
+      if (side) sideY += LANE_LABEL + LANE_GAP;
+      else mainY += LANE_LABEL + LANE_GAP;
       continue;
     }
 
@@ -137,7 +143,7 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     const top = y + LANE_LABEL;
     for (const [col, ts] of cols) {
       ts.forEach((t, i) => {
-        const n = { id: t.id, x: LEFT + col * COL, y: top + i * ROW, task: t };
+        const n = { id: t.id, x: x + col * COL, y: top + i * ROW, task: t };
         nodes.push(n); pos.set(t.id, n);
         maxX = Math.max(maxX, n.x + NODE_W);
       });
@@ -145,16 +151,18 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     const colCount = Math.max(grid ? CHAT_COLS : 1, ...[...cols.keys()].map(c => c + 1));
     lanes.push({
       id: key, requestId, stage, collapsed, title,
-      x: LEFT, y, w: requestId ? requestLaneWidth(false, colCount, 0) : (colCount - 1) * COL + NODE_W, h: LANE_LABEL + (rows - 1) * ROW + NODE_H,
+      x, y, w: requestId ? requestLaneWidth(false, colCount, 0) : (colCount - 1) * COL + NODE_W, h: LANE_LABEL + (rows - 1) * ROW + NODE_H,
       done, total: list.length, finished, running: list.filter(t => t.status === 'running').length,
     });
-    maxX = Math.max(maxX, LEFT + lanes[lanes.length - 1].w);
-    y = top + (rows - 1) * ROW + NODE_H + LANE_GAP;
+    maxX = Math.max(maxX, x + lanes[lanes.length - 1].w + 12);
+    if (side) sideY = top + (rows - 1) * ROW + NODE_H + LANE_GAP;
+    else mainY = top + (rows - 1) * ROW + NODE_H + LANE_GAP;
   }
 
-  const height = Math.max(COORD_H, y - LANE_GAP);
-  // The coordinator sits level with the first lane, so it stays on screen when the view is anchored top-left.
-  const coord = { x: 0, y: lanes.length ? LANE_LABEL - 4 : 0 };
+  // The coordinator stays level with the first main lane when the view is anchored top-left.
+  const coord = { x: COORD_LEFT, y: lanes.length ? LANE_LABEL : 0 };
+  // Lane backgrounds extend 12px sideways, 4px above and 12px below the content.
+  const height = Math.max(coord.y + COORD_H, ...lanes.map(l => l.y + l.h + 12));
 
   // Edges.
   const edges: Edge[] = [];
@@ -187,8 +195,8 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     if (!visible(t.id)) continue;
     const hasPredecessor = [t.parentId, ...t.follows, ...t.deps].some(id => id && id !== t.id && byId.has(id));
     if (t.parentId && visible(t.parentId)) add(t.parentId, t.id, 'parent');
-    // Chat work has one coordinator entry per chain, even when its predecessor is hidden.
-    else if (laneOf.get(t.id) !== 'pipeline' && laneOf.get(t.id) !== MAINTENANCE && (originOf(t) === 'plan' || !hasPredecessor)) add(COORDINATOR, t.id, 'assign');
+    // Request work has one coordinator entry per chain, even when its predecessor is hidden.
+    else if (laneOf.get(t.id) !== 'pipeline' && !GRID.has(laneOf.get(t.id)!) && (originOf(t) === 'plan' || !hasPredecessor)) add(COORDINATOR, t.id, 'assign');
     for (const d of t.deps) {
       if (!visible(d) || implied(t, d)) continue;
       if (laneOf.get(d) === 'pipeline' && laneOf.get(t.id) === 'pipeline') continue; // already drawn as flow
