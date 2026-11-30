@@ -32,7 +32,7 @@ test('request migration preserves populated legacy tasks and sessions without ba
     assert.deepEqual(getTask(task.id), task);
     assert.deepEqual(getSession(session.id), session);
     assert.equal(getTask(task.id)!.requestId, null);
-    assert.equal(getTask(task.id)!.follows, null);
+    assert.deepEqual(getTask(task.id)!.follows, []);
     assert.equal(getSession(session.id)!.requestId, null);
     assert.deepEqual(listRequests('legacy'), []);
     assert.equal(createRequest('legacy', { title: 'First new request' }).id, 'legacy-R1');

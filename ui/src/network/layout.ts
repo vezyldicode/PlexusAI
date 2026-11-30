@@ -58,7 +58,7 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     let d = 0, cur = t;
     const seen = new Set<string>([t.id]);
     while (true) {
-      const next = [cur.follows, cur.parentId].map(id => id && byId.get(id)).find(p => p && p.requestId === t.requestId && !seen.has(p.id));
+      const next = [...cur.follows, cur.parentId].map(id => id && byId.get(id)).find(p => p && p.requestId === t.requestId && !seen.has(p.id));
       if (!next) return d;
       seen.add(next.id); cur = next; d++;
     }
@@ -161,8 +161,7 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
   }
   for (const t of sorted) {
     if (!visible(t.id)) continue;
-    const follows = t.follows ?? t.laneFrom;
-    const hasPredecessor = [t.parentId, follows, ...t.deps].some(id => id && id !== t.id && byId.has(id));
+    const hasPredecessor = [t.parentId, ...t.follows, ...t.deps].some(id => id && id !== t.id && byId.has(id));
     if (t.parentId && visible(t.parentId)) add(t.parentId, t.id, 'parent');
     // Chat work has one coordinator entry per chain, even when its predecessor is hidden.
     else if (laneOf.get(t.id) !== 'pipeline' && (originOf(t) === 'plan' || !hasPredecessor)) add(COORDINATOR, t.id, 'assign');
@@ -171,7 +170,8 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
       if (laneOf.get(d) === 'pipeline' && laneOf.get(t.id) === 'pipeline') continue; // already drawn as flow
       add(d, t.id, 'dep');
     }
-    if (follows && follows !== t.parentId && !t.deps.includes(follows) && visible(follows)) add(follows, t.id, 'follows');
+    // One "builds on" edge per earlier task; a parent or dependency edge already says more.
+    for (const f of new Set(t.follows)) if (f !== t.id && f !== t.parentId && !t.deps.includes(f) && visible(f)) add(f, t.id, 'follows');
   }
   // Running agents report back to the coordinator; draw their edges last so the signal sits on top.
   edges.sort((a, b) => Number(a.live) - Number(b.live) || order(a.kind) - order(b.kind));

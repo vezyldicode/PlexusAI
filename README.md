@@ -88,7 +88,7 @@ Kết quả nằm trong chính thư mục project (nhánh `main`). Báo cáo cu�
 
 ## Yêu cầu trong Chat
 
-**Request** (Yêu cầu) gom các task làm cho cùng một việc được giao trong Chat, kể cả khi việc đó đi qua nhiều phiên chat. Mỗi project đánh số riêng `R1`, `R2`, ...; Network hiển thị task của mỗi Request trong một lane và đường `follows` nối các bước tiếp theo. Lane đã hoàn tất hoặc Request đã đóng được thu gọn; bật **Show finished** để xem lại.
+**Request** (Yêu cầu) gom các task làm cho cùng một việc được giao trong Chat, kể cả khi việc đó đi qua nhiều phiên chat. Mỗi project đánh số riêng `R1`, `R2`, ...; Network hiển thị task của mỗi Request trong một lane. Đường nét liền có mũi tên nghĩa là **phụ thuộc** (phải xong trước). Đường nét đứt màu tím nghĩa là **xây trên** (`follows`): task chỉnh tiếp kết quả của task trước. Khi một task merge, Plexus tự nối nó với task đã xong gần nhất trong cùng Request từng sửa cùng file, bỏ qua file dùng chung như `styles.css`, `src/shared/types.ts`, test, tài liệu và lockfile. Việc nối chỉ dùng git, không gọi model. Lane đã hoàn tất hoặc Request đã đóng được thu gọn; bật **Show finished** để xem lại.
 
 - Khi Coordinator tạo việc từ một phiên chat chưa chọn Request, Plexus tự tạo Request mới. Việc tiếp theo trong phiên đó dùng Request đang chọn; việc khác hẳn có thể bắt đầu Request mới.
 - Gõ `#R3` trong tin nhắn để chỉ rõ Request, hoặc chọn Request ở ô **Yêu cầu** trong Chat. Có thể kéo task sang một lane Request khác trong Network để chuyển riêng task đó.

@@ -53,6 +53,39 @@ test('chat work creates and reuses defaults; new and R3 switch defaults and reop
   assert.equal(listRequests(p.id).length, 3);
 });
 
+test('chat work picks its Request: explicit, then follows, then session default, then the session latest task, else new', () => {
+  const p = project(), s = createSession(p.id), other = createSession(p.id);
+  const r1 = createRequest(p.id, { title: 'R1 work' }), r2 = createRequest(p.id, { title: 'R2 work' });
+  const base = createTask(p.id, { ...work, requestId: r1.id });
+  updateSession(s.id, { requestId: r2.id });
+  // follows into R1 while the default is R2 → R1 (and R1 becomes the default)
+  const fix = apply(p.id, { type: 'solo_task', title: 'Fix R1', follows: `T${base.seq}` }, s.id);
+  assert.equal(fix.requestId, r1.id);
+  assert.equal(getSession(s.id)!.requestId, r1.id);
+  // follows a task without a Request falls through to the default
+  const loose = createTask(p.id, work);
+  updateSession(s.id, { requestId: r2.id });
+  assert.equal(apply(p.id, { type: 'add_task', title: 'Loose', follows: `T${loose.seq}` }, s.id).requestId, r2.id);
+  // no follows → the session default
+  assert.equal(apply(p.id, { type: 'solo_task', title: 'Default' }, s.id).requestId, r2.id);
+  // no default → the Request of this session's latest task (closed ones reopen)
+  createTask(p.id, { ...work, requestId: r2.id, originSessionId: other.id });
+  createTask(p.id, { ...work, requestId: r1.id, originSessionId: s.id });
+  updateSession(s.id, { requestId: null });
+  closeRequest(r1.id);
+  assert.equal(apply(p.id, { type: 'solo_task', title: 'Latest' }, s.id).requestId, r1.id);
+  assert.equal(getRequest(r1.id)!.status, 'open');
+  assert.equal(getSession(s.id)!.requestId, r1.id);
+  // "new" always creates one, even with follows and a default
+  const fresh = apply(p.id, { type: 'solo_task', title: 'Other purpose', request: 'new', follows: `T${base.seq}` }, s.id);
+  assert.ok(![r1.id, r2.id].includes(fresh.requestId!));
+  // nothing to go by → a new Request
+  const blank = createSession(p.id);
+  const first = apply(p.id, { type: 'add_task', title: 'Blank chat' }, blank.id);
+  assert.equal(getRequest(first.requestId!)!.title, 'Blank chat');
+  assert.equal(listRequests(p.id).length, 4);
+});
+
 test('new Requests preserve user-language task titles and never rename an existing Request', () => {
   const p = project(), s = createSession(p.id, 'Sửa giao diện');
   for (const type of ['solo_task', 'add_task']) {
@@ -69,9 +102,11 @@ test('follows resolves project tasks, with no implicit request for actions witho
   const prev = createTask(p.id, work), foreign = createTask(q.id, work);
   for (const type of ['solo_task', 'add_task']) {
     const t = apply(p.id, { type, title: type, follows: `T${prev.seq}` });
-    assert.equal(t.follows, prev.id);
+    assert.deepEqual(t.follows, [prev.id]);
     assert.equal(t.requestId, null);
   }
+  const other = createTask(p.id, work);
+  assert.deepEqual(apply(p.id, { type: 'solo_task', title: 'Several', follows: [`T${prev.seq}`, `T${other.seq}`] }).follows, [prev.id, other.id]);
   const explicit = apply(p.id, { type: 'solo_task', title: 'Explicit request', request: 'new' });
   assert.ok(explicit.requestId);
   assert.equal(apply(p.id, { type: 'add_task', title: 'Explicit selection', request: 'R1' }).requestId, explicit.requestId);
@@ -93,13 +128,13 @@ test('continue_task keeps the original request across chats, ignores request and
   closeRequest(r.id);
   const t = apply(p.id, { type: 'continue_task', task_id: `T${prev.seq}`, instructions: 'Fix it', request: 'new' }, s.id);
   assert.equal(t.requestId, r.id);
-  assert.equal(t.follows, prev.id);
+  assert.deepEqual(t.follows, [prev.id]);
   assert.equal(getSession(s.id)!.requestId, r.id);
   assert.equal(getRequest(r.id)!.status, 'open');
   assert.equal(listRequests(p.id).length, 2);
   const custom = apply(p.id, { type: 'continue_task', task_id: prev.id, instructions: 'More', request: 'R999', follows: `T${t.seq}` }, s.id);
   assert.equal(custom.requestId, r.id);
-  assert.equal(custom.follows, t.id);
+  assert.deepEqual(custom.follows, [t.id]);
   const activeCount = listTasks(p.id).length;
   apply(p.id, { type: 'continue_task', task_id: t.id, instructions: 'While queued', request: 'new' }, s.id);
   assert.equal(listTasks(p.id).length, activeCount);
@@ -108,7 +143,7 @@ test('continue_task keeps the original request across chats, ignores request and
   setStatus(legacy.id, 'done');
   const old = orchestrator.continueTask(legacy.id, 'Legacy continuation', '', s.id);
   assert.equal(old.requestId, null);
-  assert.equal(old.follows, legacy.id);
+  assert.deepEqual(old.follows, [legacy.id]);
   // A task without a Request leaves the session's default as it is.
   assert.equal(getSession(s.id)!.requestId, r.id);
 });
@@ -120,10 +155,10 @@ test('solo_task reusing the last solo conversation does not imply follows', () =
   setStatus(prev.id, 'done');
   const next = apply(p.id, { type: 'solo_task', title: 'Unrelated' }, s.id);
   assert.equal(next.laneFrom, prev.id);
-  assert.equal(next.follows, null);
+  assert.deepEqual(next.follows, []);
   setStatus(next.id, 'done');
   const linked = apply(p.id, { type: 'solo_task', title: 'Fix first', follows: `T${prev.seq}` }, s.id);
-  assert.equal(linked.follows, prev.id);
+  assert.deepEqual(linked.follows, [prev.id]);
 });
 
 test('request management moves only the named task and selects, clears or creates session defaults', () => {
@@ -231,7 +266,7 @@ test('coordinator output parses request actions and teaches request selection an
   const system = buildCoordinatorSystem(project(), getRole('coordinator'), true);
   assert.match(system, /#R3 means request "R3"/);
   assert.match(system, /another session, ask the user before creating a task/);
-  assert.match(system, /"follows":"T15"/);
+  assert.match(system, /"follows":\["T15"\]/);
   for (const tools of [true, false]) {
     const prompt = buildCoordinatorSystem(project(), getRole('coordinator'), tools);
     assert.match(prompt, /Name new Requests in the language the user writes in, not English by default/);

@@ -50,12 +50,12 @@ test('two chat sessions share a Request through solo work, continuation and clos
   await send(b.id, { type: 'solo_task', title: 'Join request', description: 'FILE: second.txt', follows: `T${first.seq}` }, 1);
   const [, second] = await done(2);
   assert.equal(second.requestId, r1.id);
-  assert.equal(second.follows, first.id);
+  assert.deepEqual(second.follows, [first.id]);
 
   await send(b.id, { type: 'continue_task', task_id: `T${second.seq}`, instructions: 'Also FILE: third.txt' }, 2);
   const all = await done(3);
   assert.equal(all[2].requestId, r1.id);
-  assert.equal(all[2].follows, second.id);
+  assert.deepEqual(all[2].follows, [second.id]);
   assert.equal((await requests()).length, 1);
 
   await send(b.id, { type: 'close_request', request: 'R1' }, 3);
@@ -72,5 +72,5 @@ test('two chat sessions share a Request through solo work, continuation and clos
   assert.equal(moved.find(t => t.id === second.id).requestId, null);
   assert.equal(moved.find(t => t.id === first.id).requestId, closed.id);
   assert.equal(moved.find(t => t.id === all[2].id).requestId, closed.id);
-  assert.equal(moved.find(t => t.id === second.id).follows, first.id);
+  assert.deepEqual(moved.find(t => t.id === second.id).follows, [first.id]);
 });

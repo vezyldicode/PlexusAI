@@ -6,7 +6,7 @@ import type { Request, Task } from '../src/shared/types.ts';
 
 const task = (seq: number, extra: Partial<Task> = {}): Task => ({
   id: `p-T${seq}`, seq, title: `Task ${seq}`, kind: 'build', status: 'running',
-  adhoc: true, parentId: null, deps: [], follows: null, laneFrom: null, ...extra,
+  adhoc: true, parentId: null, deps: [], follows: [], laneFrom: null, ...extra,
 } as Task);
 const request = (seq: number, status: Request['status'] = 'open'): Request => ({ id: `r${seq}`, projectId: 'p', seq, title: `Request ${seq}`, status, createdAt: '', updatedAt: '', closedAt: null });
 
@@ -36,18 +36,20 @@ test('From chat remains an empty drop destination when all chat tasks have Reque
     'a finished From chat lane remains a destination while Request tasks exist');
 });
 
-test('follows connects consecutive chat tasks and falls back to laneFrom', () => {
-  const tasks = [task(18), task(19, { follows: 'p-T18' }), task(20, { laneFrom: 'p-T19' })];
-  const edges = layout(tasks, true).edges.filter(e => e.kind === 'follows');
-  assert.deepEqual(edges.map(e => [e.from, e.to]), [['p-T18', 'p-T19'], ['p-T19', 'p-T20']]);
+test('follows draws one edge per earlier task; reusing a conversation (laneFrom) draws none', () => {
+  const tasks = [task(18), task(19, { follows: ['p-T18'] }), task(20, { laneFrom: 'p-T19' }), task(21, { follows: ['p-T18', 'p-T19', 'p-T18'] })];
+  const graph = layout(tasks, true);
+  const edges = graph.edges.filter(e => e.kind === 'follows');
+  assert.deepEqual(edges.map(e => [e.from, e.to]), [['p-T18', 'p-T19'], ['p-T18', 'p-T21'], ['p-T19', 'p-T21']]);
+  assert.ok(graph.edges.some(e => e.kind === 'assign' && e.to === 'p-T20'), 'a lane continuation without follows is a chain root');
 });
 
 test('coordinator connects only to chat chain roots, including finished and independent roots', () => {
   for (const requestId of [null, 'r1']) {
     const tasks = [
       task(1, { requestId, status: 'done' }),
-      task(2, { requestId, follows: 'p-T1' }),
-      task(3, { requestId, laneFrom: 'p-T2' }),
+      task(2, { requestId, follows: ['p-T1'] }),
+      task(3, { requestId, follows: ['p-T2'], laneFrom: 'p-T2' }),
       task(4, { requestId, parentId: 'p-T2' }),
       task(5, { requestId, deps: ['p-T2'] }),
       task(6, { requestId }),
@@ -64,7 +66,7 @@ test('coordinator connects only to chat chain roots, including finished and inde
 test('hidden predecessors do not turn chat continuations into coordinator entry points', () => {
   const tasks = [
     task(1, { requestId: 'r1', status: 'done' }),
-    task(2, { requestId: 'r2', follows: 'p-T1' }),
+    task(2, { requestId: 'r2', follows: ['p-T1'] }),
     task(3, { requestId: 'r2' }),
   ];
   const graph = layout(tasks, true, [request(1), request(2)]);
@@ -75,9 +77,9 @@ test('hidden predecessors do not turn chat continuations into coordinator entry 
 test('follows skips hidden endpoints and existing parent or dependency edges', () => {
   const tasks = [
     task(18, { adhoc: false, status: 'done' }),
-    task(19, { follows: 'p-T18' }),
-    task(20, { follows: 'p-T19', deps: ['p-T19'] }),
-    task(21, { follows: 'p-T19', parentId: 'p-T19' }),
+    task(19, { follows: ['p-T18'] }),
+    task(20, { follows: ['p-T19'], deps: ['p-T19'] }),
+    task(21, { follows: ['p-T19'], parentId: 'p-T19' }),
   ];
   assert.deepEqual(layout(tasks, false).edges.filter(e => e.kind === 'follows'), []);
   assert.deepEqual(layout(tasks, true).edges.filter(e => e.kind === 'follows').map(e => e.to), ['p-T19']);
@@ -86,8 +88,8 @@ test('follows skips hidden endpoints and existing parent or dependency edges', (
 test('Request lanes sort newest first and place follows and parent chains in columns', () => {
   const tasks = [
     task(1, { requestId: 'r1' }),
-    task(2, { requestId: 'r1', follows: 'p-T1' }),
-    task(3, { requestId: 'r1', follows: 'p-T1' }),
+    task(2, { requestId: 'r1', follows: ['p-T1'] }),
+    task(3, { requestId: 'r1', follows: ['p-T1'] }),
     task(4, { requestId: 'r1', parentId: 'p-T2' }),
     task(5, { requestId: 'r2' }),
     task(6),
@@ -119,8 +121,8 @@ test('Request block widths fit measured titles when collapsed and task columns w
   assert.equal(requestLaneWidth(false, 3, 10), NODE_W + 2 * 256);
   const tasks = [
     task(1, { requestId: 'r1' }),
-    task(2, { requestId: 'r1', follows: 'p-T1' }),
-    task(3, { requestId: 'r1', follows: 'p-T2' }),
+    task(2, { requestId: 'r1', follows: ['p-T1'] }),
+    task(3, { requestId: 'r1', follows: ['p-T2'] }),
     task(4, { requestId: 'r2' }),
   ];
   const requests = [request(1), { ...request(2), title: 'Sửa lỗi hiển thị' }];

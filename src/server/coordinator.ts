@@ -19,7 +19,7 @@ import {
 import { buildCoordinatorPrompt, buildCoordinatorSystem, buildCoordinatorTurnPrompt, type StatusDigest } from './prompts.ts';
 import { getRole } from './roles.ts';
 import { runtime } from './runtime.ts';
-import { countByStatus, createTask, findTask, listTasks, setStatus, shortId, updateTask } from './tasks.ts';
+import { countByStatus, createTask, findTask, getTask, listTasks, setStatus, shortId, updateTask } from './tasks.ts';
 import { orchestrator, pickAccount } from './orchestrator.ts';
 import { addWorktree, commitAll, deleteBranchIfMerged, git, hasCommitsAhead, removeWorktree, revParse, snapshotCommit } from './util/git.ts';
 import { resumeWorthIt, ROLE_EFFORT } from './worker.ts';
@@ -141,6 +141,7 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
   const p = mustProject(projectId);
   const done: string[] = [];
   const task = (ref: string) => { const t = findTask(projectId, ref); if (!t || t.projectId !== projectId) throw new Error(`unknown task ${ref}`); return t; };
+  const followIds = (f: string | string[] | undefined) => f === undefined ? undefined : (Array.isArray(f) ? f : [f]).map(ref => task(ref).id);
   const session = () => {
     const s = sessionId ? mustSession(sessionId) : null;
     if (s && s.projectId !== projectId) throw new Error('chat session belongs to another project');
@@ -151,11 +152,20 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
     if (!r) throw new Error(`unknown request ${ref}`);
     return r;
   };
-  const workRequest = (ref: string | undefined, title: string): string | null => {
+  // Which Request new chat work joins: the named one; else the Request of the work it follows (even when the session's
+  // default is another one); else the session's default; else the Request of the session's latest task; else a new one.
+  const inferredRequest = (s: NonNullable<ReturnType<typeof session>>, follows: string[] | undefined): string | null => {
+    const fromFollows = (follows ?? []).map(id => getTask(id)?.requestId).find(Boolean);
+    if (fromFollows) return fromFollows;
+    if (s.requestId) return s.requestId;
+    return listTasks(projectId).filter(t => t.originSessionId === s.id && t.requestId).at(-1)?.requestId ?? null;
+  };
+  const workRequest = (ref: string | undefined, title: string, follows?: string[]): string | null => {
     const s = session();
     if (ref === undefined && !s) return null;
+    const known = ref === undefined ? inferredRequest(s!, follows) : ref === 'new' ? null : ref;
     // Keep the supplied task/chat title verbatim, including the user's language; existing titles stay untouched.
-    const r = ref === 'new' || (ref === undefined && !s?.requestId) ? createRequest(projectId, { title }) : request(ref ?? s!.requestId!);
+    const r = known ? request(known) : createRequest(projectId, { title });
     if (r.status === 'closed') reopenRequest(r.id);
     if (s && s.requestId !== r.id) updateSession(s.id, { requestId: r.id });
     return r.id;
@@ -173,8 +183,8 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
         case 'stop': orchestrator.stop(projectId, sessionId); done.push('stopped'); break;
         case 'add_task': {
           validateTaskAttachments(sessionId, attachedIds(a));
-          const follows = a.follows !== undefined ? task(a.follows).id : null;
-          const requestId = workRequest(a.request, a.title);
+          const follows = followIds(a.follows);
+          const requestId = workRequest(a.request, a.title, follows);
           const status = mustProject(projectId).status;
           // The pipeline is paused / stopped / not started: the task is part of this chat request. It runs now (with its
           // review, fixes and merge) and the rest of the pipeline stays as it is. It can only wait for finished work or
@@ -198,8 +208,8 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           // one is still cheap to resume (it knows the code already), unless asked for a fresh one.
           const pin = a.account ? accountRef(a.account) : null;
           // Reusing the last agent's conversation (soloLane) is not "follows": only an explicit follows links the tasks.
-          const follows = a.follows !== undefined ? task(a.follows).id : null;
-          const requestId = workRequest(a.request, a.title);
+          const follows = followIds(a.follows);
+          const requestId = workRequest(a.request, a.title, follows);
           const fork = a.fresh ? null : coordinatorFork(projectId, sessionId, turn);
           const forkOk = fork && (!pin || pin === fork.cliAccountId);
           const lane = a.fresh || forkOk ? null : soloLane(projectId, sessionId);
@@ -213,7 +223,7 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
         case 'continue_task': {
           const prev = task(a.task_id);
           session();
-          const follows = a.follows !== undefined ? task(a.follows).id : undefined;
+          const follows = followIds(a.follows);
           const t = orchestrator.continueTask(prev.id, a.instructions, a.title, sessionId, false, attachedIds(a), follows);
           done.push(t.id === prev.id ? `message queued for ${shortId(prev)} (still active)` : `${shortId(t)} continues ${shortId(prev)}${t.laneFrom ? ' in its conversation' : ''}`);
           break;

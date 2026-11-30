@@ -15,6 +15,7 @@ import { ACTIVE, createTask, getTask, listTasks, pathsOverlap, runnableTasks, se
 import { changedLines, deleteBranchIfMerged, git, hasCommitsAhead, pruneTaskBranches, removeWorktree } from './util/git.ts';
 import { baseRef, commitsSince, conflictNotice, FOLDER_SYNC_BRANCH, mergeIntoBase, onFolderConflict, prepareProjectRepo, type MergeOutcome, type SyncResult } from './checkout.ts';
 import { CONTEXT_DIR } from './context.ts';
+import { branchFiles, inferFollows, mergeHistory } from './follows.ts';
 import { running, runAttempt, writesCode, type AttemptOutcome } from './worker.ts';
 import { appConfig } from './config.ts';
 import { attachmentNote, copyTaskAttachments, validateTaskAttachments } from './attachments.ts';
@@ -247,15 +248,15 @@ export class Orchestrator {
    * More work for the agent that did `id`: a new task that continues its CLI conversation in the same worktree path
    * (a lane), so the agent does not re-read the project. Code-writing kinds continue as single-agent work.
    */
-  continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[], follows?: string): Task {
+  continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[], follows?: string[]): Task {
     const prev = getTask(id);
     if (!prev) throw new Error('no such task');
     validateTaskAttachments(sessionId, attachments);
     const session = sessionId ? mustSession(sessionId) : null;
     if (session && session.projectId !== prev.projectId) throw new Error('chat session belongs to another project');
-    if (follows) {
-      const prior = getTask(follows);
-      if (!prior || prior.projectId !== prev.projectId) throw new Error(`unknown task ${follows}`);
+    for (const f of follows ?? []) {
+      const prior = getTask(f);
+      if (!prior || prior.projectId !== prev.projectId) throw new Error(`unknown task ${f}`);
     }
     if (prev.requestId && getRequest(prev.requestId)?.status === 'closed') reopenRequest(prev.requestId);
     // A task without a Request (older work) leaves the session's default as it is.
@@ -268,7 +269,7 @@ export class Orchestrator {
     const t = createTask(prev.projectId, {
       title: title || `${fromUser ? USER_FOLLOW_UP : 'Continue '}${shortId(prev)}: ${instructions.split('\n')[0].slice(0, 60)}`, description: instructions,
       role: 'solo', kind: 'solo', priority: 80, adhoc: true, originSessionId: sessionId ?? prev.originSessionId, laneFrom: prev,
-      paths: prev.paths, pinnedAccountId: prev.pinnedAccountId, requestId: prev.requestId, follows: follows ?? prev.id,
+      paths: prev.paths, pinnedAccountId: prev.pinnedAccountId, requestId: prev.requestId, follows: follows ?? [prev.id],
     });
     copyTaskAttachments(sessionId, attachments, t.id);
     // The model and effort chosen for that agent carry over to its continuation.
@@ -845,9 +846,11 @@ export class Orchestrator {
 
   private async doMerge(p: Project, t: Task) {
     if (!t.branch) { setStatus(t.id, 'done'); this.markChainDone(t); return; }
+    const links = await this.inferredFollows(p, t);
     const r = await mergeIntoBase(p, t.branch, `merge ${shortId(t)}: ${t.title}`);
     this.reportSync(p, r, t);
     if (r.ok) {
+      if (links) updateTask(t.id, { follows: links }, true);
       setStatus(t.id, 'done');
       this.markChainDone(t);
       if (t.worktree) await removeWorktree(p.path, t.worktree).catch(() => {});
@@ -874,6 +877,16 @@ export class Orchestrator {
       description: `Branch ${t.branch} conflicts with ${baseRef(p)}:\n${r.detail.slice(0, 1500)}`,
       lastAccountId: t.authorAccountId, // the author's conversation knows this branch best
     });
+  }
+
+  /** Earlier tasks of the same Request that changed the files this branch changes (git only; never blocks a merge). */
+  private async inferredFollows(p: Project, t: Task): Promise<string[] | null> {
+    if (!t.requestId || !t.branch) return null;
+    try {
+      const base = baseRef(p);
+      const [changed, history] = await Promise.all([branchFiles(p.path, base, t.branch), mergeHistory(p.path, base)]);
+      return inferFollows(t, changed, history, listTasks(p.id));
+    } catch { return null; }
   }
 
   /** When a fix/review chain completes, mark the original code task and intermediate tasks done. */

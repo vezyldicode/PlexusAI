@@ -684,11 +684,11 @@ const FromChat = ({ origin }: { origin: Origin }) => origin && (
 );
 
 function TaskLinks({ task, requests, byId, onOpen }: { task: Task; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void }) {
-  const previous = byId.get(task.follows ?? task.laneFrom ?? '');
+  const previous = task.follows.map(id => byId.get(id)).filter((t): t is Task => !!t);
   const request = requests.find(r => r.id === task.requestId);
-  if (!previous && !request) return null;
+  if (!previous.length && !request) return null;
   return <div className="agent-meta">
-    {previous && <span><button className="link-btn" onClick={() => onOpen(previous.id)}>Follows T{previous.seq}</button></span>}
+    {previous.length > 0 && <span>Builds on {previous.map(p => <button key={p.id} className="link-btn" onClick={() => onOpen(p.id)}>T{p.seq}</button>)}</span>}
     {request && <span>Request R{request.seq} · {request.title}</span>}
   </div>;
 }

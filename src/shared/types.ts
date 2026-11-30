@@ -171,8 +171,8 @@ export interface Task {
   deps: string[];
   parentId: string | null;
   requestId: string | null;
-  /** Previous task in this work, independent of agent conversation reuse. */
-  follows: string | null;
+  /** Earlier tasks whose results this work builds on (set by the coordinator or inferred from files at merge). */
+  follows: string[];
   branch: string | null;
   worktree: string | null;
   priority: number;
@@ -443,7 +443,7 @@ export type AgentResult = z.infer<typeof AgentResultSchema>;
 
 // ---------------- Coordinator contract ----------------
 
-const requestWorkFields = { request: z.string().optional(), follows: z.string().optional() };
+const requestWorkFields = { request: z.string().optional(), follows: z.union([z.string(), z.array(z.string())]).optional() };
 
 export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('pause') }),

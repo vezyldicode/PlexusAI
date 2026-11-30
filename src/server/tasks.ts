@@ -12,9 +12,17 @@ function rowToTask(r: any): Task {
     models: json(r.models, {}), efforts: json(r.efforts, {}), paths: json(r.paths, []), originSessionId: r.origin_session_id ?? null,
     adhoc: !!r.adhoc, cliSessionId: r.cli_session_id ?? null, cliAccountId: r.cli_account_id ?? null,
     cliCtxTokens: r.cli_ctx_tokens ?? 0, cliUsedAt: r.cli_used_at ?? null, cliForkCwd: r.cli_fork_cwd ?? null, pinnedAccountId: r.pinned_account_id ?? null,
-    laneFrom: r.lane_from ?? null, requestId: r.request_id ?? null, follows: r.follows ?? null,
+    laneFrom: r.lane_from ?? null, requestId: r.request_id ?? null, follows: parseFollows(r.follows),
     inbox: json(r.inbox, []), createdAt: r.created_at, updatedAt: r.updated_at,
   };
+}
+
+/** `follows` is a JSON array; older rows hold a single task id. */
+export function parseFollows(v: unknown): string[] {
+  if (typeof v !== 'string' || !v) return [];
+  if (!v.startsWith('[')) return [v];
+  const ids = json<unknown[]>(v, []);
+  return Array.isArray(ids) ? ids.filter((x): x is string => typeof x === 'string') : [];
 }
 
 export const ACTIVE: TaskStatus[] = ['pending', 'running', 'interrupted', 'in_review'];
@@ -62,7 +70,7 @@ export function createTask(projectId: string, t: {
   /** Chat session this work belongs to; defaults to the parent task's. */
   originSessionId?: string | null;
   requestId?: string | null;
-  follows?: string | null;
+  follows?: string[];
   adhoc?: boolean; lastAccountId?: string | null;
   /** Continue this task's agent: same worktree path and CLI conversation (see `laneFields`). */
   laneFrom?: Task | null;
@@ -79,7 +87,8 @@ export function createTask(projectId: string, t: {
   const adhoc = t.adhoc ?? (t.parentId ? !!(db.prepare('SELECT adhoc AS a FROM tasks WHERE id = ?').get(t.parentId) as any)?.a : false);
   const requestId = t.requestId !== undefined ? t.requestId :
     (t.parentId ? getTask(t.parentId)?.requestId : null) ?? t.laneFrom?.requestId ?? null;
-  const follows = t.follows !== undefined ? t.follows : t.laneFrom?.id ?? null;
+  // Reusing an agent's conversation (laneFrom) is not "builds on": only explicit or inferred links are kept.
+  const follows = t.follows?.length ? JSON.stringify([...new Set(t.follows)]) : null;
   db.prepare(`INSERT INTO tasks (id, project_id, seq, title, description, role, kind, status, deps, parent_id, branch, worktree, priority,
               acceptance, ac_ids, author_account_id, review_cycles, paths, origin_session_id, adhoc, last_account_id, created_at, updated_at, request_id, follows)
               VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)

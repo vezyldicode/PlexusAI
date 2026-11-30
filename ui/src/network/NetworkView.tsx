@@ -157,6 +157,13 @@ export function NetworkView({ detail, requests, sessions, onSession, reloadSessi
 
       <div className="net-world" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
         <svg className="net-edges" width={g.width + 64} height={g.height + 64} aria-hidden>
+          <defs>
+            {(['dep', 'follows'] as const).map(k => (
+              <marker key={k} id={`arrow-${k}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto">
+                <path className={`arrow-${k}`} d="M0,0 L8,4 L0,8 z" />
+              </marker>
+            ))}
+          </defs>
           {g.lanes.map(l => <rect key={l.id} className={`lane-bg ${l.running ? 'live' : ''}`} x={l.x - 12} y={l.y - 4} width={l.w + 24} height={l.h + 16} rx={14} />)}
           {g.edges.map(e => (
             <g key={e.id} className={`edge e-${e.kind} ${e.live ? 'live' : ''} ${active === e.to || active === e.from ? 'sel' : ''}`}>
@@ -303,7 +310,8 @@ export function NetworkView({ detail, requests, sessions, onSession, reloadSessi
       <div className="net-legend">
         <span><Dot state="running" /> Running</span><span><Dot state="pending" /> Queued</span><span><Dot state="in_review" /> In review</span>
         <span><Dot state="done" /> Done</span><span><Dot state="blocked" /> Blocked</span><span><Dot state="failed" /> Failed</span>
-        <span><svg width="20" height="8" aria-hidden><path d="M0 4 H20" stroke="currentColor" strokeDasharray="6 4" /></svg> Follows</span>
+        <span className="lg-edge"><svg width="24" height="8" aria-hidden><path className="lg-dep" d="M0 4 H18" /><path className="arrow-dep" d="M17,0 L24,4 L17,8 z" /></svg> Depends on</span>
+        <span className="lg-edge"><svg width="24" height="8" aria-hidden><path className="lg-follows" d="M0 4 H18" /><path className="arrow-follows" d="M17,0 L24,4 L17,8 z" /></svg> Builds on</span>
       </div>
     </div>
   );
