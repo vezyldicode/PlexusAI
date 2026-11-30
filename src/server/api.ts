@@ -21,7 +21,8 @@ import {
 import { deleteRole, listRoles, resetRole, saveRole } from './roles.ts';
 import { createSkill, deleteSkill, installSkill, listSkills, removeTemp, setSkillEnabled, skillFiles } from './skills.ts';
 import { countByStatus, findTask, getTask, listRuns, listTasks, shortId, updateTask } from './tasks.ts';
-import { closeRequest, getRequest, listRequests, listReviews, reopenRequest, setCharter, updateRequest } from './requests.ts';
+import { closeRequest, createRequest, getRequest, listRequests, listReviews, reopenRequest, setCharter, updateRequest } from './requests.ts';
+import { adoptIntoRequest } from './request-grouping.ts';
 import type { Run } from '../shared/types.ts';
 import { projectUsage } from './usage.ts';
 import { readLogTurns, turnMessages } from './runlog.ts';
@@ -115,6 +116,9 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
     if (r.projectId !== projectId) throw new Error('request belongs to another project');
     return r.id;
   };
+
+  /** Task references ("T5" or ids) given as one string or a list. */
+  const taskRefs = (v: unknown): string[] => (Array.isArray(v) ? v : typeof v === 'string' && v ? [v] : []).map(String);
 
   app.get('/api/health', async () => ({ ok: true, app: 'plexus' }));
   // Graceful stop (running agents are interrupted and resume on next start).
@@ -250,9 +254,9 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
     return { header: `${shortId(t)} run ${run.id} on ${run.accountId} (${run.outcome ?? 'running'}), log: ${run.logPath}${lines.length > tail ? ` — last ${tail} of ${lines.length} lines` : ''}`, lines: lines.slice(-tail) };
   });
   app.post('/api/projects/:id/main/begin', async req => ({ text: await beginMainEdit(id(req), body(req).sessionId ?? null) }));
-  app.post('/api/projects/:id/main/commit', async req => ({ text: await commitMainEdit(id(req), String(body(req).message ?? ''), body(req).sessionId ?? null) }));
+  app.post('/api/projects/:id/main/commit', async req => ({ text: await commitMainEdit(id(req), String(body(req).message ?? ''), body(req).sessionId ?? null, taskRefs(body(req).follows)) }));
   app.post('/api/projects/:id/coordinator-workspace', async req => ({ text: await coordinatorWorkspace(id(req), body(req).sessionId ?? null) }));
-  app.post('/api/projects/:id/coordinator-workspace/merge', async req => ({ text: await mergeCoordinatorWorkspace(id(req), String(body(req).message ?? ''), body(req).sessionId ?? null) }));
+  app.post('/api/projects/:id/coordinator-workspace/merge', async req => ({ text: await mergeCoordinatorWorkspace(id(req), String(body(req).message ?? ''), body(req).sessionId ?? null, taskRefs(body(req).follows)) }));
   app.get('/api/projects/:id/memory', async req => {
     const p = mustProject(id(req));
     return Object.fromEntries(MEMORY_FILES.map(f => [f, readMemory(p, f)]));
@@ -439,6 +443,16 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
     }
     return updateTask(t.id, { ...(b.priority !== undefined && { priority: Number(b.priority) }), ...(b.description !== undefined && { description: String(b.description) }), ...(b.title !== undefined && { title: String(b.title) }), ...(b.models && typeof b.models === 'object' && { models: cleanModels(b.models) }), ...(b.efforts && typeof b.efforts === 'object' && { efforts: cleanEfforts(b.efforts) }), ...(pin !== undefined && { pinnedAccountId: pin }),
       ...('requestId' in b && { requestId: requestIdFor(t.projectId, b.requestId) }) });
+  });
+  // Turn standalone work into a Request of its own (with its review / fix sub-tasks); the user names it in the charter.
+  app.post('/api/tasks/:id/request', async req => {
+    const t = getTask(id(req));
+    if (!t) throw new Error('no such task');
+    if (t.requestId) throw new Error('the task already belongs to a Request');
+    if (!t.adhoc) throw new Error('only chat work can get a Request');
+    const r = createRequest(t.projectId, { title: String(body(req).title ?? '').trim() || t.title });
+    adoptIntoRequest(t.projectId, [t], r.id);
+    return r;
   });
   app.post('/api/tasks/:id/cancel', async req => { orchestrator.cancelTask(id(req)); return getTask(id(req)); });
   app.post('/api/tasks/:id/retry', async req => { orchestrator.retryTask(id(req)); return getTask(id(req)); });

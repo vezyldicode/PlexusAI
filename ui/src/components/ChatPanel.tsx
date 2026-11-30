@@ -59,7 +59,7 @@ export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, 
         ? <CoordinatorChat key={s.sessionId ?? ''} project={detail.project} accounts={s.accounts} sessionId={s.sessionId} messages={s.messages} thinking={s.sessionId ? s.thinking[s.sessionId] ?? null : null}
             live={s.sessionId ? s.live[s.sessionId] ?? null : null} onError={s.setError} reload={s.loadDetail} />
         : byId.get(active)!.kind === 'coordinator'
-          ? <CoordinatorRecord key={active} task={byId.get(active)!} origin={origin(byId.get(active))} requests={s.requests} byId={byId} onOpen={onOpen} />
+          ? <CoordinatorRecord key={active} task={byId.get(active)!} origin={origin(byId.get(active))} requests={s.requests} byId={byId} onOpen={onOpen} reload={s.loadDetail} onError={s.setError} />
           : <AgentChat key={active} task={byId.get(active)!} origin={origin(byId.get(active))} requests={s.requests} byId={byId} onOpen={onOpen} info={detail.models?.[active]} accounts={s.accounts} logTick={s.logTick} onError={s.setError} reload={s.loadDetail} />}
     </aside>
   );
@@ -685,18 +685,26 @@ const FromChat = ({ origin }: { origin: Origin }) => origin && (
   <span><button className="link-btn" title="Open the chat this came from" onClick={origin.open}>From chat: {origin.title}</button></span>
 );
 
-function TaskLinks({ task, requests, byId, onOpen }: { task: Task; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void }) {
+/** Chat work without a Request can become one: it moves there with its review and fix sub-tasks. */
+function TaskLinks({ task, requests, byId, onOpen, reload, onError }: { task: Task; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; reload: () => void; onError: (e: string) => void }) {
+  const [busy, setBusy] = useState(false);
   const previous = task.follows.map(id => byId.get(id)).filter((t): t is Task => !!t);
   const request = requests.find(r => r.id === task.requestId);
-  if (!previous.length && !request) return null;
+  const standalone = !task.requestId && task.adhoc && !task.parentId;
+  if (!previous.length && !request && !standalone) return null;
+  const promote = () => {
+    setBusy(true);
+    api('POST', `/api/tasks/${task.id}/request`, {}).then(reload).catch(e => onError(e.message)).finally(() => setBusy(false));
+  };
   return <div className="agent-meta">
     {previous.length > 0 && <span>Builds on {previous.map(p => <button key={p.id} className="link-btn" onClick={() => onOpen(p.id)}>T{p.seq}</button>)}</span>}
     {request && <span>Request R{request.seq} · {request.title}</span>}
+    {standalone && <span><button className="link-btn" disabled={busy} title="Move this task into a Request of its own, to add a charter, follow-ups and acceptance" onClick={promote}>Create Request</button></span>}
   </div>;
 }
 
 /** Work the coordinator did itself: its commit message and the files it changed. There is no agent run to show. */
-function CoordinatorRecord({ task, origin, requests, byId, onOpen }: { task: Task; origin: Origin; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void }) {
+function CoordinatorRecord({ task, origin, requests, byId, onOpen, reload, onError }: { task: Task; origin: Origin; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; reload: () => void; onError: (e: string) => void }) {
   const body = task.description.split(/\r?\n/).slice(1).join('\n').trim();
   return (
     <div className="chat agent">
@@ -705,7 +713,7 @@ function CoordinatorRecord({ task, origin, requests, byId, onOpen }: { task: Tas
         <div className="agent-meta">
           <span>Coordinator edit</span><span>{timeAgo(task.updatedAt)}</span><FromChat origin={origin} />
         </div>
-        <TaskLinks task={task} requests={requests} byId={byId} onOpen={onOpen} />
+        <TaskLinks task={task} requests={requests} byId={byId} onOpen={onOpen} reload={reload} onError={onError} />
       </header>
       <div className="stream record">
         {body && <Markdown className="record-body" text={body} />}
@@ -787,7 +795,7 @@ function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTi
           <FromChat origin={origin} />
           {total && <span><TokenStat total={total} runs={(runs ?? []).filter(x => x.usage).length} run={lastRun?.usage} /></span>}
         </div>
-        <TaskLinks task={task} requests={requests} byId={byId} onOpen={onOpen} />
+        <TaskLinks task={task} requests={requests} byId={byId} onOpen={onOpen} reload={reload} onError={onError} />
       </header>
 
       <div className="stream" ref={follow.ref} onScroll={follow.onScroll}>

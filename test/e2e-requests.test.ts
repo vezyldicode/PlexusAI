@@ -37,20 +37,25 @@ test('two chat sessions share a Request through solo work, continuation and clos
     return all.length === count && all[count - 1].status === 'done' ? all : null;
   }, 45_000, `task ${count} done`);
 
+  // One simple pass stays standalone (From chat).
   await send(a.id, { type: 'solo_task', title: 'First request', description: 'FILE: first.txt' }, 1);
   const [first] = await done(1);
+  assert.equal(first.requestId, null);
+  assert.deepEqual(await requests(), []);
+
+  // A follow-up from another chat groups both into a new Request.
+  await send(b.id, { type: 'solo_task', title: 'Join request', description: 'FILE: second.txt', follows: `T${first.seq}` }, 1);
+  const [firstAfter, second] = await done(2);
   const [r1] = await requests();
   assert.equal(r1.seq, 1);
-  assert.equal(first.requestId, r1.id);
+  assert.equal(second.requestId, r1.id);
+  assert.equal(firstAfter.requestId, r1.id);
+  assert.deepEqual(second.follows, [first.id]);
 
   // The lane's New chat flow creates a session, then PATCHes its default before opening it.
   await call('PATCH', `/api/chat-sessions/${b.id}`, { requestId: r1.id });
   const sessions = await call('GET', `/api/projects/${project.id}/chat-sessions`);
   assert.equal(sessions.find((s: any) => s.id === b.id).requestId, r1.id);
-  await send(b.id, { type: 'solo_task', title: 'Join request', description: 'FILE: second.txt', follows: `T${first.seq}` }, 1);
-  const [, second] = await done(2);
-  assert.equal(second.requestId, r1.id);
-  assert.deepEqual(second.follows, [first.id]);
 
   await send(b.id, { type: 'continue_task', task_id: `T${second.seq}`, instructions: 'Also FILE: third.txt' }, 2);
   const all = await done(3);

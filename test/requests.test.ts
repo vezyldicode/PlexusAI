@@ -164,6 +164,18 @@ test('request APIs list, rename, close/reopen and validate task/chat association
     assert.equal(getSession(s.id)!.requestId, null);
     assert.equal((await patch('/api/tasks/missing', { requestId: r.id })).statusCode, 400);
     assert.equal((await patch('/api/chat-sessions/missing', { requestId: r.id })).statusCode, 400);
+
+    // "Create Request" on standalone chat work: it moves there with its sub-tasks; pipeline or grouped work cannot.
+    const post = (url: string, payload: object = {}) => app.inject({ method: 'POST', url, headers, payload });
+    const chatWork = createTask(p.id, { title: 'Chat fix', role: 'solo', kind: 'solo', adhoc: true });
+    const sub = createTask(p.id, { title: 'Review', role: 'reviewer', kind: 'review', adhoc: true, parentId: chatWork.id });
+    const made = await post(`/api/tasks/${chatWork.id}/request`);
+    assert.equal(made.statusCode, 200, made.body);
+    assert.equal(made.json().title, 'Chat fix');
+    assert.deepEqual([getTask(chatWork.id)!.requestId, getTask(sub.id)!.requestId], [made.json().id, made.json().id]);
+    assert.equal((await post(`/api/tasks/${chatWork.id}/request`)).statusCode, 400);
+    assert.equal((await post(`/api/tasks/${t.id}/request`)).statusCode, 400);
+    assert.equal((await post('/api/tasks/missing/request')).statusCode, 400);
     addReview(r.id, t.id, [], 'Saved round');
     deleteProject(p.id);
     assert.deepEqual(listRequests(p.id), []);

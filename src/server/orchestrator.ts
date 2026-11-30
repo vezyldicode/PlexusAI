@@ -4,6 +4,7 @@ import type { Account, AgentResult, Project, Task } from '../shared/types.ts';
 import { listAccounts, releaseCooldowns } from './accounts.ts';
 import { mustSession, setControlSession, updateSession } from './chat.ts';
 import { getRequest, reopenRequest } from './requests.ts';
+import { requestForFollowUp } from './request-grouping.ts';
 import { finishRequestEvaluation, refreshRequests, verdict, verifyRequest } from './request-acceptance.ts';
 import { getDb, now } from './db.ts';
 import { bus } from './events.ts';
@@ -282,17 +283,19 @@ export class Orchestrator {
       if (!prior || prior.projectId !== prev.projectId) throw new Error(`unknown task ${f}`);
     }
     if (prev.requestId && getRequest(prev.requestId)?.status === 'closed') reopenRequest(prev.requestId);
-    // A task without a Request (older work) leaves the session's default as it is.
-    if (session && prev.requestId && session.requestId !== prev.requestId) updateSession(session.id, { requestId: prev.requestId });
     if (ACTIVE.includes(prev.status) && prev.status !== 'blocked') {
       // Still running or queued: the instructions go to its inbox instead.
       const copied = copyTaskAttachments(sessionId, attachments, prev.id);
       return this.sendMessage(prev.id, [instructions, attachmentNote(copied)].filter(Boolean).join('\n'));
     }
+    // More work on finished work is a follow-up: it keeps the original Request; standalone work (one simple pass so far)
+    // and its continuation move into a new Request together, named after the original task (request-grouping.ts).
+    const followed = [prev, ...(follows ?? []).map(f => getTask(f)!)];
+    const requestId = requestForFollowUp(prev.projectId, followed, null, prev.title)?.request.id ?? null;
     const t = createTask(prev.projectId, {
       title: title || `${fromUser ? USER_FOLLOW_UP : 'Continue '}${shortId(prev)}: ${instructions.split('\n')[0].slice(0, 60)}`, description: instructions,
       role: 'solo', kind: 'solo', priority: 80, adhoc: true, originSessionId: sessionId ?? prev.originSessionId, laneFrom: prev,
-      paths: prev.paths, pinnedAccountId: prev.pinnedAccountId, requestId: prev.requestId, follows: follows ?? [prev.id],
+      paths: prev.paths, pinnedAccountId: prev.pinnedAccountId, requestId, follows: follows ?? [prev.id],
     });
     copyTaskAttachments(sessionId, attachments, t.id);
     // The model and effort chosen for that agent carry over to its continuation.

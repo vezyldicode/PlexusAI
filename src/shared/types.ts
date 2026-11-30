@@ -480,8 +480,12 @@ export type AgentResult = z.infer<typeof AgentResultSchema>;
 
 /** A Request charter as the coordinator writes it (done_when: 2-5 verifiable criteria). */
 const CharterSchema = z.object({ objective: z.string(), brief: z.string().optional(), done_when: z.array(z.string()).optional() });
-/** `charter` applies only when the action creates a new Request ("request": "new" or none to join). */
-const requestWorkFields = { request: z.string().optional(), follows: z.union([z.string(), z.array(z.string())]).optional(), charter: CharterSchema.optional() };
+/**
+ * `request`: "R3", "new" or "none" (standalone); omitted = the Request of the followed work, else the chat's default,
+ * else a new one when it follows standalone work, else none. `charter` and `request_title` apply only to a new Request
+ * (or `charter` to one without a charter yet).
+ */
+const requestWorkFields = { request: z.string().optional(), follows: z.union([z.string(), z.array(z.string())]).optional(), charter: CharterSchema.optional(), request_title: z.string().optional() };
 
 export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('pause') }),
