@@ -161,15 +161,16 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
   }
   for (const t of sorted) {
     if (!visible(t.id)) continue;
+    const follows = t.follows ?? t.laneFrom;
+    const hasPredecessor = [t.parentId, follows, ...t.deps].some(id => id && id !== t.id && byId.has(id));
     if (t.parentId && visible(t.parentId)) add(t.parentId, t.id, 'parent');
-    // Chat tasks get an edge only while they run; a line to every past request would bury the feature lanes.
-    else if (laneOf.get(t.id) === CHAT ? t.status === 'running' : laneOf.get(t.id) !== 'pipeline') add(COORDINATOR, t.id, 'assign');
+    // Chat work has one coordinator entry per chain, even when its predecessor is hidden.
+    else if (laneOf.get(t.id) !== 'pipeline' && (originOf(t) === 'plan' || !hasPredecessor)) add(COORDINATOR, t.id, 'assign');
     for (const d of t.deps) {
       if (!visible(d)) continue;
       if (laneOf.get(d) === 'pipeline' && laneOf.get(t.id) === 'pipeline') continue; // already drawn as flow
       add(d, t.id, 'dep');
     }
-    const follows = t.follows ?? t.laneFrom;
     if (follows && follows !== t.parentId && !t.deps.includes(follows) && visible(follows)) add(follows, t.id, 'follows');
   }
   // Running agents report back to the coordinator; draw their edges last so the signal sits on top.

@@ -42,6 +42,36 @@ test('follows connects consecutive chat tasks and falls back to laneFrom', () =>
   assert.deepEqual(edges.map(e => [e.from, e.to]), [['p-T18', 'p-T19'], ['p-T19', 'p-T20']]);
 });
 
+test('coordinator connects only to chat chain roots, including finished and independent roots', () => {
+  for (const requestId of [null, 'r1']) {
+    const tasks = [
+      task(1, { requestId, status: 'done' }),
+      task(2, { requestId, follows: 'p-T1' }),
+      task(3, { requestId, laneFrom: 'p-T2' }),
+      task(4, { requestId, parentId: 'p-T2' }),
+      task(5, { requestId, deps: ['p-T2'] }),
+      task(6, { requestId }),
+    ];
+    const graph = layout(tasks, true, [request(1)]);
+    assert.deepEqual(graph.edges.filter(e => e.kind === 'assign').map(e => e.to), ['p-T1', 'p-T6']);
+    assert.deepEqual(graph.edges.filter(e => e.kind !== 'assign').map(e => [e.kind, e.from, e.to]).sort(), [
+      ['follows', 'p-T1', 'p-T2'], ['follows', 'p-T2', 'p-T3'],
+      ['parent', 'p-T2', 'p-T4'], ['dep', 'p-T2', 'p-T5'],
+    ].sort());
+  }
+});
+
+test('hidden predecessors do not turn chat continuations into coordinator entry points', () => {
+  const tasks = [
+    task(1, { requestId: 'r1', status: 'done' }),
+    task(2, { requestId: 'r2', follows: 'p-T1' }),
+    task(3, { requestId: 'r2' }),
+  ];
+  const graph = layout(tasks, true, [request(1), request(2)]);
+  assert.ok(!graph.nodes.some(n => n.id === 'p-T1'));
+  assert.deepEqual(graph.edges.filter(e => e.kind === 'assign').map(e => e.to), ['p-T3']);
+});
+
 test('follows skips hidden endpoints and existing parent or dependency edges', () => {
   const tasks = [
     task(18, { adhoc: false, status: 'done' }),
