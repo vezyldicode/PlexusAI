@@ -71,6 +71,11 @@ export function deleteSession(id: string): void {
   bus.emitEvent('chat.session', s.projectId, { ...s, deleted: true }, false);
 }
 
+/** A chat nobody wrote in: no messages from anyone. */
+export function sessionIsEmpty(id: string): boolean {
+  return !getDb().prepare('SELECT 1 FROM messages WHERE session_id = ? LIMIT 1').get(id);
+}
+
 export function deleteProjectSessions(projectId: string): void {
   for (const s of listSessions(projectId, true)) deleteSessionAttachments(s.id);
   getDb().prepare('DELETE FROM chat_sessions WHERE project_id = ?').run(projectId);

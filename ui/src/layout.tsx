@@ -1,5 +1,6 @@
 // Shell plumbing: state kept across reloads, media queries, and the drag handle that resizes the side panels.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { readDraft, saveDraft } from './drafts.ts';
 
 const read = (k: string) => { try { return localStorage.getItem(k); } catch { return null; } };
 const write = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
@@ -13,6 +14,13 @@ export function useStored<T>(key: string, init: T): [T, (v: T | ((p: T) => T)) =
   });
   useEffect(() => { write(key, JSON.stringify(v)); }, [key, v]);
   return [v, setV];
+}
+
+/** Text state for a chat composer that starts from the saved draft and keeps it up to date. Remount per scope. */
+export function useDraft(scope: string | null): [string, (text: string) => void] {
+  const [text, setText] = useState(() => readDraft(scope));
+  useEffect(() => saveDraft(scope, text), [scope, text]);
+  return [text, setText];
 }
 
 export function useMedia(query: string): boolean {
@@ -67,6 +75,50 @@ export function Resizer({ side, width, min, max, onWidth, onReset, label }: {
         const grow = side === 'right' ? 'ArrowRight' : 'ArrowLeft', shrink = side === 'right' ? 'ArrowLeft' : 'ArrowRight';
         if (e.key === grow) { e.preventDefault(); onWidth(clamp(width + step, min, max)); }
         if (e.key === shrink) { e.preventDefault(); onWidth(clamp(width - step, min, max)); }
+      }} />
+  );
+}
+
+export const COMPOSER_MIN = 56;
+/** The composer may take at most 480px or 60% of the window, whichever is smaller. */
+export const composerMax = (viewport: number) => Math.max(COMPOSER_MIN, Math.min(480, Math.round(viewport * 0.6)));
+
+/**
+ * Horizontal handle on the top edge of a chat composer: dragging up makes the message box taller.
+ * The height is shared by every chat and kept across reloads; double-click returns to the default.
+ */
+export function ComposerGrip({ box }: { box: RefObject<HTMLTextAreaElement | null> }) {
+  const [height, setHeight] = useStored<number | null>('plexus.composer.h', null);
+  const start = useRef<{ y: number; h: number } | null>(null);
+  const [drag, setDrag] = useState(false);
+  const set = useCallback((h: number) => setHeight(clamp(Math.round(h), COMPOSER_MIN, composerMax(innerHeight))), [setHeight]);
+  // Apply the stored height, clamped again in case the window is now smaller.
+  useEffect(() => {
+    const el = box.current;
+    if (el) el.style.height = height == null ? '' : `${clamp(height, COMPOSER_MIN, composerMax(innerHeight))}px`;
+  }, [box, height]);
+  const move = useCallback((e: PointerEvent) => { if (start.current) set(start.current.h + start.current.y - e.clientY); }, [set]);
+  const up = useCallback(() => {
+    start.current = null; setDrag(false);
+    document.body.classList.remove('resizing-rows');
+    removeEventListener('pointermove', move); removeEventListener('pointerup', up);
+  }, [move]);
+  useEffect(() => up, [up]);
+  const now = () => box.current?.getBoundingClientRect().height ?? height ?? COMPOSER_MIN;
+  return (
+    <div className={`composer-grip ${drag ? 'drag' : ''}`} role="separator" aria-orientation="horizontal" aria-label="Message box height"
+      aria-valuemin={COMPOSER_MIN} aria-valuemax={composerMax(innerHeight)} aria-valuenow={Math.round(now())} tabIndex={0} title="Drag to resize. Double-click to reset"
+      onPointerDown={e => {
+        e.preventDefault();
+        start.current = { y: e.clientY, h: now() }; setDrag(true);
+        document.body.classList.add('resizing-rows');
+        addEventListener('pointermove', move); addEventListener('pointerup', up);
+      }}
+      onDoubleClick={() => setHeight(null)}
+      onKeyDown={e => {
+        const step = e.shiftKey ? 48 : 16;
+        if (e.key === 'ArrowUp') { e.preventDefault(); set(now() + step); }
+        if (e.key === 'ArrowDown') { e.preventDefault(); set(now() - step); }
       }} />
   );
 }

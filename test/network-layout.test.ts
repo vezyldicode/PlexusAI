@@ -20,9 +20,10 @@ test('Request drops move, clear on From chat, or do nothing on the same or pipel
   assert.equal(requestDrop(null), undefined);
 });
 
-test('From chat remains an empty drop destination when all chat tasks have Requests', () => {
+test('From chat is hidden when empty and appears as a drop destination while a Request task is dragged', () => {
   for (const showFinished of [true, false]) {
-    const graph = layout([task(1, { requestId: 'r1' })], showFinished, [request(1)]);
+    assert.equal(layout([task(1, { requestId: 'r1' })], showFinished, [request(1)]).lanes.some(l => l.id === 'chat'), false);
+    const graph = layout([task(1, { requestId: 'r1' })], showFinished, [request(1)], new Map(), undefined, true);
     const lane = graph.lanes.find(l => l.id === 'chat')!;
     assert.equal(lane.title, 'From chat');
     assert.equal(lane.total, 0);
@@ -32,8 +33,33 @@ test('From chat remains an empty drop destination when all chat tasks have Reque
   }
   assert.equal(layout([], true).lanes.length, 0);
   assert.equal(layout([task(1, { adhoc: false })], true).lanes.some(l => l.id === 'chat'), false);
-  assert.ok(layout([task(1, { requestId: 'r1' }), task(2, { status: 'done' })], false, [request(1)]).lanes.some(l => l.id === 'chat'),
-    'a finished From chat lane remains a destination while Request tasks exist');
+  assert.equal(layout([task(1, { requestId: 'r1' }), task(2, { status: 'done' })], false, [request(1)]).lanes.some(l => l.id === 'chat'), false,
+    'a finished From chat lane hides with finished lanes');
+  assert.ok(layout([task(1, { requestId: 'r1' }), task(2, { status: 'done' })], false, [request(1)], new Map(), undefined, true).lanes.some(l => l.id === 'chat'),
+    'a finished From chat lane stays a destination during a drag');
+});
+
+test('Plexus upkeep tasks share one Maintenance lane after every other lane', () => {
+  const plan = { adhoc: false };
+  const tasks = [
+    task(1, { ...plan, kind: 'ingest', title: 'Check the documentation' }),
+    task(2, { ...plan, kind: 'architect' }),
+    task(3, { ...plan, kind: 'compact', title: 'Compact the decision log' }),
+    task(4, plan),
+    task(5, { requestId: 'r1' }),
+    task(6),
+    task(7, { ...plan, kind: 'compact', title: 'Compact the decision log' }),
+  ];
+  const graph = layout(tasks, true, [request(1)]);
+  assert.deepEqual(graph.lanes.map(l => l.id), ['pipeline', 'p-T4', 'request:r1', 'chat', 'maintenance']);
+  const lane = graph.lanes.at(-1)!;
+  assert.equal(lane.title, 'Maintenance');
+  assert.equal(lane.total, 2);
+  assert.ok(graph.nodes.some(n => n.id === 'p-T1' && graph.lanes[0].y < n.y && n.y < graph.lanes[1].y), 'the doc check opening the pipeline stays in it');
+  // Without other pipeline work the doc checks are upkeep too, and do not chain into a flow.
+  const upkeep = layout([task(1, { ...plan, kind: 'ingest' }), task(2, { ...plan, kind: 'compact' }), task(3, { ...plan, kind: 'ingest' }), task(4)], true);
+  assert.deepEqual(upkeep.lanes.map(l => [l.id, l.total]), [['chat', 1], ['maintenance', 3]]);
+  assert.equal(upkeep.edges.some(e => e.kind === 'flow'), false);
 });
 
 test('follows draws one edge per earlier task; reusing a conversation (laneFrom) draws none', () => {
@@ -133,7 +159,7 @@ test('closed or completed Requests collapse and hide with finished lanes', () =>
 });
 
 test('Request block widths fit measured titles when collapsed and task columns when expanded', () => {
-  assert.equal(requestLaneWidth(true, 8, 123.4), 232);
+  assert.equal(requestLaneWidth(true, 8, 123.4), 246);
   assert.equal(requestLaneWidth(false, 1, 1000), NODE_W);
   assert.equal(requestLaneWidth(false, 3, 10), NODE_W + 2 * 256);
   const tasks = [
@@ -147,27 +173,23 @@ test('Request block widths fit measured titles when collapsed and task columns w
   assert.equal(graph.lanes.find(l => l.requestId === 'r1')!.w, NODE_W + 2 * 256);
   assert.equal(graph.lanes.find(l => l.requestId === 'r2')!.w, NODE_W, 'a neighbouring chain does not widen a single-task Request');
   const collapsed = layout(tasks, true, requests, new Map([['r1', true], ['r2', true]]), title => title.includes('Sửa') ? 150 : 90);
-  assert.deepEqual(collapsed.lanes.filter(l => l.requestId).map(l => [l.w, l.collapsed]), [[258, true], [198, true]]);
+  assert.deepEqual(collapsed.lanes.filter(l => l.requestId).map(l => [l.w, l.collapsed]), [[272, true], [212, true]]);
   assert.equal(collapsed.nodes.length, 0, 'active Requests can also collapse');
   assert.ok(collapsed.lanes[0].h < graph.lanes[0].h);
   assert.equal(layout(tasks, true, requests, new Map([['r1', false]])).nodes.length, 4, 'a second title click restores the chain');
 });
 
-test('Request stage badges reserve measured width in collapsed headers without widening task columns', () => {
+test('Request lanes carry a stage dot instead of a label, without widening the header beyond the dot', () => {
   const tasks = [task(1, { requestId: 'r1' })];
-  for (const [stage, label] of [['ready', 'Ready'], ['verifying', 'Verifying'], ['awaiting', 'Awaiting acceptance'], ['rework', 'Rework'], ['accepted', 'Accepted']] as const) {
+  for (const [stage, label] of [[null, 'In progress'], ['open', 'In progress'], ['ready', 'Ready'], ['verifying', 'Verifying'], ['awaiting', 'Awaiting acceptance'], ['rework', 'Rework'], ['accepted', 'Accepted']] as const) {
     const requests = [{ ...request(1), stage }];
     const measured: string[] = [];
-    const graph = layout(tasks, true, requests, new Map([['r1', true]]), text => { measured.push(text); return text === label ? 111.2 : 90.1; });
-    assert.equal(graph.lanes[0].stageLabel, label);
-    assert.deepEqual(measured, ['R1 Request 1', label]);
-    assert.equal(graph.lanes[0].w, 91 + 108 + 112 + 20);
+    const graph = layout(tasks, true, requests, new Map([['r1', true]]), text => { measured.push(text); return 90.1; });
+    assert.deepEqual(graph.lanes[0].stage, { key: stage ?? 'open', label });
+    assert.deepEqual(measured, ['R1 Request 1']);
+    assert.equal(graph.lanes[0].w, 91 + 108 + 14);
     assert.equal(layout(tasks, true, requests).lanes[0].w, NODE_W);
-    assert.equal(layout(tasks, true, requests).lanes[0].stageLabel, label);
   }
-  for (const stage of [null, 'open'] as const) {
-    const lane = layout(tasks, true, [{ ...request(1), stage }], new Map([['r1', true]]), () => 90).lanes[0];
-    assert.equal(lane.stageLabel, null);
-    assert.equal(lane.w, 198);
-  }
+  assert.deepEqual(layout(tasks, true, [request(1, 'closed')]).lanes[0].stage, { key: 'closed', label: 'Closed' });
+  assert.equal(layout([task(1)], true).lanes[0].stage, undefined);
 });

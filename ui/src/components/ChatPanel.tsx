@@ -4,7 +4,7 @@ import { api, clock, timeAgo, token } from '../api.ts';
 import type { LiveActivity, ProjectDetail, Plexus } from '../store.ts';
 import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project, Provider, Request, Role, RunTiming, Task, TaskModelInfo, TokenUsage } from '../types.ts';
 import { ContextMenu, Dot, Ic, label, Tokens, UsageBreakdown, fmtTokens } from '../ui.tsx';
-import { useStored } from '../layout.tsx';
+import { ComposerGrip, useDraft, useStored } from '../layout.tsx';
 import { COORDINATOR } from '../network/layout.ts';
 import { groupEvents, parsePlan, PlanCard, ToolGroup } from '../activity.tsx';
 import { effortsFor, shownModel, useModels } from '../models.tsx';
@@ -53,7 +53,7 @@ export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, 
         tools={<>
           {mode === 'docked' && <button className="icon-btn" title="Auto-hide chat" aria-label="Auto-hide chat" onClick={onUnpin}><Ic i={PanelRightClose} /></button>}
           {mode === 'auto' && <button className="icon-btn" title="Keep chat open" aria-label="Keep chat open" onClick={onPin}><Ic i={PanelRightOpen} /></button>}
-          {mode === 'overlay' && <button className="icon-btn" title="Close chat" aria-label="Close chat" onClick={onHide}><Ic i={X} /></button>}
+          {mode === 'overlay' && <button className="icon-btn" title="Close chat" aria-label="Close chat" onClick={() => { s.leaveSession(); onHide(); }}><Ic i={X} /></button>}
         </>} />
       {onCoordinator
         ? <CoordinatorChat key={s.sessionId ?? ''} project={detail.project} accounts={s.accounts} sessionId={s.sessionId} messages={s.messages} thinking={s.sessionId ? s.thinking[s.sessionId] ?? null : null}
@@ -81,7 +81,7 @@ function Conversations({ project, s, tabs, byId, active, viewing, onActivate, on
   // Choosing a conversation folds the list back to the one row naming it.
   const pick = (id: string) => { setDeleting(null); s.setSessionId(id); onActivate(COORDINATOR); setOpen(false); };
   const pickAgent = (id: string) => { onActivate(id); setOpen(false); };
-  const create = () => api<ChatSession>('POST', `/api/projects/${project.id}/chat-sessions`, {}).then(c => { s.loadSessions(); pick(c.id); }).catch(e => onError(e.message));
+  const create = () => s.createSession().then(c => pick(c.id)).catch(e => onError(e.message));
   const rename = (id: string, v: string) => {
     setRenaming(null);
     const t = v.trim();
@@ -376,7 +376,8 @@ function Elapsed({ since }: { since: number }) {
 }
 
 function CoordinatorChat({ project, accounts, sessionId, messages, thinking, live, onError, reload }: { project: Project; accounts: Account[]; sessionId: string | null; messages: ChatMessage[]; thinking: string | null; live: LiveActivity | null; onError: (e: string) => void; reload: () => void }) {
-  const [text, setText] = useState('');
+  const [text, setText] = useDraft(sessionId);
+  const box = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const uploads = useUploads(sessionId, onError);
   const [picking, setPicking] = useState(false);
@@ -456,7 +457,8 @@ function CoordinatorChat({ project, accounts, sessionId, messages, thinking, liv
             {x.progress < 1 && !x.error && <div className="upload-progress"><span style={{ width: `${Math.round(x.progress * 100)}%` }} /></div>}
             <button aria-label={`Remove ${x.file.name}`} onClick={() => uploads.remove(x.key)}><Ic i={X} size={14} /></button>
           </div>))}</div>}
-        <textarea value={text} rows={3} placeholder="Message the coordinator" onChange={e => setText(e.target.value)}
+        <ComposerGrip box={box} />
+        <textarea ref={box} value={text} rows={3} placeholder="Message the coordinator" onChange={e => setText(e.target.value)}
           onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); uploads.add(files); } }}
           onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
         <div className="composer-bar">
@@ -716,7 +718,8 @@ function CoordinatorRecord({ task, origin, requests, byId, onOpen }: { task: Tas
 
 function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTick, onError, reload }: { task: Task; origin: Origin; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; info: TaskModelInfo | undefined; accounts: Account[]; logTick: number; onError: (e: string) => void; reload: () => void }) {
   const [runs, setRuns] = useState<RunTurns[] | null>(null);
-  const [text, setText] = useState('');
+  const [text, setText] = useDraft(`task:${task.id}`);
+  const box = useRef<HTMLTextAreaElement>(null);
   const [picking, setPicking] = useState(false);
   const closePicker = useCallback(() => setPicking(false), []);
   const catalog = useModels();
@@ -848,7 +851,8 @@ function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTi
 
       <div className="composer">
         {picking && info && <AgentPicker task={task} info={info} accounts={accounts} catalog={catalog} onError={onError} reload={reload} onClose={closePicker} />}
-        <textarea value={text} rows={3}
+        <ComposerGrip box={box} />
+        <textarea ref={box} value={text} rows={3}
           placeholder={finished ? 'More work or a question for this agent (it continues its own conversation)' : task.status === 'blocked' ? 'Answer the agent, it waits for this' : 'Message for this agent, delivered with its next run'}
           onChange={e => setText(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
         <div className="composer-bar">

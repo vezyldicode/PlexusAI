@@ -15,7 +15,7 @@ interface Props {
   requests: Request[];
   sessions: ChatSession[];
   onSession: (id: string) => void;
-  reloadSessions: () => void;
+  createSession: (requestId: string) => Promise<ChatSession>;
   accounts: Account[];
   lastLine: Record<string, LogLine>;
   thinking: string | null;
@@ -27,7 +27,7 @@ interface Props {
 
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export function NetworkView({ detail, requests, sessions, onSession, reloadSessions, accounts, lastLine, thinking, active, onOpen, onError, reload }: Props) {
+export function NetworkView({ detail, requests, sessions, onSession, createSession, accounts, lastLine, thinking, active, onOpen, onError, reload }: Props) {
   const [showFinished, setShowFinished] = useState(() => localStorage.getItem('plexus.net.finished') !== '0');
   const [collapsedRequests, setCollapsedRequests] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [fontsReady, setFontsReady] = useState(false);
@@ -37,7 +37,10 @@ export function NetworkView({ detail, requests, sessions, onSession, reloadSessi
     if (ctx) ctx.font = `400 12px ${getComputedStyle(document.body).fontFamily}`;
     return (title: string) => ctx?.measureText(title).width ?? [...title].length * 8;
   }, [fontsReady]);
-  const g = useMemo(() => layout(detail.tasks, showFinished, requests, collapsedRequests, measureTitle), [detail.tasks, showFinished, requests, collapsedRequests, measureTitle]);
+  const [dragged, setDragged] = useState<string | null>(null);
+  // "From chat" shows while a task with a Request is dragged, as the place to clear it.
+  const clearing = !!dragged && !!detail.tasks.find(t => t.id === dragged)?.requestId;
+  const g = useMemo(() => layout(detail.tasks, showFinished, requests, collapsedRequests, measureTitle, clearing), [detail.tasks, showFinished, requests, collapsedRequests, measureTitle, clearing]);
   const [sessionMenu, setSessionMenu] = useState<string | null>(null);
   const [creatingChat, setCreatingChat] = useState<string | null>(null);
   const openSession = (id: string) => { setSessionMenu(null); onSession(id); onOpen(COORDINATOR); };
@@ -45,14 +48,11 @@ export function NetworkView({ detail, requests, sessions, onSession, reloadSessi
     if (creatingChat) return;
     setCreatingChat(requestId);
     try {
-      const session = await api<ChatSession>('POST', `/api/projects/${detail.project.id}/chat-sessions`, {});
-      await api('PATCH', `/api/chat-sessions/${session.id}`, { requestId });
-      reloadSessions();
+      const session = await createSession(requestId);
       openSession(session.id);
     } catch (e: any) { onError(e.message); }
     finally { setCreatingChat(null); }
   };
-  const [dragged, setDragged] = useState<string | null>(null);
   const [overLane, setOverLane] = useState<string | null>(null);
   const dropTarget = (laneRequestId?: string | null) => {
     const task = detail.tasks.find(t => t.id === dragged);
@@ -183,9 +183,8 @@ export function NetworkView({ detail, requests, sessions, onSession, reloadSessi
               const next = new Map(prev);
               next.set(l.requestId!, !l.collapsed);
               return next;
-            })}><Ic i={ChevronRight} size={14} /><span>{l.title}</span></button> : <><span className="lane-name">{l.title}</span><span className="lane-meta num">{l.done}/{l.total}</span></>}
+            })}><Ic i={ChevronRight} size={14} />{l.stage && <span className={`dot stage-dot st-${l.stage.key}`} role="img" aria-label={l.stage.label} title={l.stage.label} />}<span>{l.title}</span></button> : <><span className="lane-name">{l.title}</span><span className="lane-meta num">{l.done}/{l.total}</span></>}
             {l.requestId && <>
-              {l.stageLabel && <span className="lane-stage" title={l.stageLabel}>{l.stageLabel}</span>}
               <span className="lane-actions">
                 <button className={`icon-btn ${requests.find(r => r.id === l.requestId)?.objective ? '' : 'faint'}`} title="Request charter: objective and instructions" aria-label={`Charter of ${l.title}`}
                   aria-expanded={sessionMenu === `charter:${l.id}`} aria-controls={`charter-${l.id}`}

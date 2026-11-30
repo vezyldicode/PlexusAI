@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Account, AcceptanceItemLike, ChatMessage, ChatStep, ChatSession, Project, ProjectUsage, Request, Task, TaskModelInfo } from './types.ts';
-import { api, connectEvents, projectRequests, type PlexusEvent } from './api.ts';
+import { api, connectEvents, projectRequests, token, type PlexusEvent } from './api.ts';
+import { discardOnLeave } from './drafts.ts';
 import { parsePlan, planLine, type PlanItem } from './activity.tsx';
 
 /**
@@ -42,6 +43,8 @@ export function usePlexus(selectedId: string | null) {
   const curSession = useRef<string | null>(null);
   curSession.current = sessionId;
   const timers = useRef<Record<string, number>>({});
+  /** Chats started in this window that have not had a message yet. */
+  const fresh = useRef(new Set<string>());
 
   const debounce = (key: string, fn: () => void, ms = 250) => {
     clearTimeout(timers.current[key]);
@@ -71,7 +74,10 @@ export function usePlexus(selectedId: string | null) {
     if (!id) { setMessages([]); return; }
     const sid = curSession.current;
     if (!sid) { setMessages([]); return; }
-    api<ChatMessage[]>('GET', `/api/projects/${id}/messages?session=${sid}`).then(m => { if (sel.current === id && curSession.current === sid) setMessages(m); });
+    api<ChatMessage[]>('GET', `/api/projects/${id}/messages?session=${sid}`).then(m => {
+      if (m.length) fresh.current.delete(sid);
+      if (sel.current === id && curSession.current === sid) setMessages(m);
+    });
   }, []);
   const loadSessions = useCallback(() => {
     const id = sel.current;
@@ -87,20 +93,45 @@ export function usePlexus(selectedId: string | null) {
       setSessionIdState(list.find(x => x.id === remembered)?.id ?? list[0]?.id ?? null);
     }).catch(() => {});
   }, []);
+  /** Leaving a new chat with nothing sent and no draft deletes it. `unloading`: the page is closing, so the request must outlive it. */
+  const discardIfEmpty = useCallback((sid: string | null, unloading = false) => {
+    if (!sid || !discardOnLeave(sid, fresh.current)) return;
+    fresh.current.delete(sid);
+    const path = `/api/chat-sessions/${sid}?ifEmpty=1`;
+    if (unloading) void fetch(path, { method: 'DELETE', keepalive: true, headers: { 'x-plexus-token': token } }).catch(() => {});
+    else api('DELETE', path).catch(() => {});
+  }, []);
+  /** A new chat, optionally for a Request. The caller opens it with setSessionId. */
+  const createSession = useCallback(async (requestId?: string) => {
+    const session = await api<ChatSession>('POST', `/api/projects/${sel.current}/chat-sessions`, {});
+    fresh.current.add(session.id);
+    if (requestId) await api('PATCH', `/api/chat-sessions/${session.id}`, { requestId });
+    loadSessions();
+    return session;
+  }, [loadSessions]);
+  /** Closing the chat counts as leaving the conversation on screen. */
+  const leaveSession = useCallback(() => discardIfEmpty(curSession.current), [discardIfEmpty]);
+  useEffect(() => {
+    const unload = () => discardIfEmpty(curSession.current, true);
+    addEventListener('pagehide', unload);
+    return () => removeEventListener('pagehide', unload);
+  }, [discardIfEmpty]);
   const setSessionId = useCallback((sid: string) => {
+    if (curSession.current !== sid) discardIfEmpty(curSession.current);
     if (sel.current) { try { localStorage.setItem(`plexus.chat.${sel.current}`, sid); } catch { /* ignore */ } }
     setSessionIdState(sid);
-  }, []);
+  }, [discardIfEmpty]);
 
   /** True once the first projects and accounts reads have settled (the boot screen waits for it). */
   const [loaded, setLoaded] = useState(false);
   useEffect(() => { void Promise.allSettled([loadProjects(), loadAccounts()]).then(() => setLoaded(true)); }, [loadProjects, loadAccounts]);
   useEffect(() => {
+    discardIfEmpty(curSession.current); // the chat left behind in the previous project
     setLogs([]); setLastLine({}); setThinking({}); setSessions([]); setSessionIdState(null); setMessages([]); setRequests([]);
     loadDetail(); loadRequests(); loadSessions();
     if (selectedId) api<PlexusEvent[]>('GET', `/api/projects/${selectedId}/events?limit=150`).then(setActivity).catch(() => {});
     else setActivity([]);
-  }, [selectedId, loadDetail, loadRequests, loadSessions]);
+  }, [selectedId, loadDetail, loadRequests, loadSessions, discardIfEmpty]);
   useEffect(() => { loadMessages(); }, [sessionId, loadMessages]);
 
   useEffect(() => connectEvents(e => {
@@ -153,7 +184,7 @@ export function usePlexus(selectedId: string | null) {
   const [, setTick] = useState(0);
   useEffect(() => { const t = setInterval(() => setTick(x => x + 1), 5000); return () => clearInterval(t); }, []);
 
-  return { loaded, projects, accounts, detail, requests, messages, sessions, sessionId, setSessionId, loadSessions, loadRequests, logs, lastLine, logTick, activity, connected, thinking, live, error, setError, loadProjects, loadAccounts, loadDetail, loadMessages };
+  return { loaded, projects, accounts, detail, requests, messages, sessions, sessionId, setSessionId, createSession, leaveSession, loadSessions, loadRequests, logs, lastLine, logTick, activity, connected, thinking, live, error, setError, loadProjects, loadAccounts, loadDetail, loadMessages };
 }
 
 export type Plexus = ReturnType<typeof usePlexus>;

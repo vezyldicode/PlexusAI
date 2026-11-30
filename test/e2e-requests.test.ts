@@ -63,7 +63,7 @@ test('two chat sessions share a Request through solo work, continuation and clos
   assert.equal(closed.status, 'closed');
   assert.ok(closed.closedAt);
   const graph = layout(await tasks(), true, [closed], new Map([[closed.id, false]]));
-  assert.deepEqual(graph.lanes.map(l => l.id), [`request:${closed.id}`, 'chat']);
+  assert.deepEqual(graph.lanes.map(l => l.id), [`request:${closed.id}`], 'an empty From chat lane stays hidden');
   assert.deepEqual(graph.nodes.map(n => n.id).sort(), all.map((t: any) => t.id).sort());
   assert.deepEqual(graph.edges.filter(e => e.kind === 'follows').map(e => [e.from, e.to]),
     [[first.id, second.id], [second.id, all[2].id]]);

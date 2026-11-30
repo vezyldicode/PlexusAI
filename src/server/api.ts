@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import type { Provider } from '../shared/types.ts';
 import { addAccount, getAccount, listAccounts, openLogin, probeAccount, removeAccount, updateAccount } from './accounts.ts';
 import { syncBranch, unwatchBranch } from './branch.ts';
-import { createSession, defaultSession, deleteSession, listSessions, markRead, mustSession, updateSession } from './chat.ts';
+import { createSession, defaultSession, deleteSession, listSessions, markRead, mustSession, sessionIsEmpty, updateSession } from './chat.ts';
 import { applyActions, beginMainEdit, closeSessionWorkspace, commitMainEdit, coordinatorTarget, coordinatorWorkspace, handleChat, mergeCoordinatorWorkspace, resolveProposal, setSessionChoice, statusDigest } from './coordinator.ts';
 import { bus, recentEvents } from './events.ts';
 import { orchestrator } from './orchestrator.ts';
@@ -311,12 +311,16 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
     return updateSession(s.id, { ...(b.title !== undefined && { title: String(b.title) }), ...(b.archived !== undefined && { archived: !!b.archived }),
       ...('requestId' in b && { requestId: requestIdFor(s.projectId, b.requestId) }) });
   });
+  // ?ifEmpty=1: discard a new chat that was left without a message; anything else stays, without an error.
   app.delete('/api/chat-sessions/:id', async req => {
     const s = mustSession(id(req));
-    if (listSessions(s.projectId).filter(x => x.id !== s.id).length === 0) throw new Error('the last chat cannot be deleted; start a new one first');
+    const last = listSessions(s.projectId).filter(x => x.id !== s.id).length === 0;
+    if (['1', 'true'].includes(String((req.query as any)?.ifEmpty ?? ''))) {
+      if (last || !sessionIsEmpty(s.id)) return { ok: true, deleted: false };
+    } else if (last) throw new Error('the last chat cannot be deleted; start a new one first');
     await closeSessionWorkspace(s.projectId, s.id);
     deleteSession(s.id);
-    return { ok: true };
+    return { ok: true, deleted: true };
   });
   app.post('/api/chat-sessions/:id/read', async req => markRead(id(req)));
   // The coordinator picker of one chat: { accountId?: id | null (Automatic), model?: id | null, effort?: level | null }.

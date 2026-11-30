@@ -1,5 +1,5 @@
 import type { Request, Task } from '../types.ts';
-import { requestStageLabel } from './acceptance.ts';
+import { requestStageDot, type StageDot } from './acceptance.ts';
 
 /**
  * Lays the agent network out as lanes, left to right:
@@ -7,7 +7,8 @@ import { requestStageLabel } from './acceptance.ts';
  *  - one "Pipeline" lane for the phase tasks (analyse → architect → plan → QA → evaluate),
  *  - one lane per feature: a root build task followed by its review / fix / integrate children,
  *  - one lane per Request, newest first, then a "From chat" lane for work without a Request,
- *    laid out as a grid because those tasks don't depend on each other.
+ *    laid out as a grid because those tasks don't depend on each other,
+ *  - last, one "Maintenance" lane for Plexus's own upkeep (compacting the decision log, checking the docs).
  * Positions are deterministic so nodes don't jump around while Plexus runs.
  */
 
@@ -25,22 +26,29 @@ const PIPELINE_KINDS = new Set(['ingest', 'architect', 'plan', 'qa', 'evaluate']
 const FINISHED = new Set(['done', 'cancelled']);
 const CHAT = 'chat';
 const CHAT_COLS = 2; // as wide as the pipeline lane
+const MAINTENANCE = 'maintenance';
+const GRID = new Set([CHAT, MAINTENANCE]);
+const STAGE_DOT = 14; // 8px dot + 6px gap before a Request title
 
 /** Where a task came from: the planned pipeline, the coordinator chat, or the coordinator's own edit. */
 export const originOf = (t: Task): 'plan' | 'chat' | 'coordinator' => (t.kind === 'coordinator' ? 'coordinator' : t.adhoc ? 'chat' : 'plan');
 
 export interface NodeBox { id: string; x: number; y: number; task: Task }
 export interface Edge { id: string; from: string; to: string; kind: 'assign' | 'parent' | 'dep' | 'flow' | 'follows'; live: boolean; d: string }
-export interface Lane { id: string; title: string; x: number; y: number; w: number; h: number; done: number; total: number; finished: boolean; running: number; requestId?: string; stageLabel?: string | null; collapsed: boolean }
+export interface Lane { id: string; title: string; x: number; y: number; w: number; h: number; done: number; total: number; finished: boolean; running: number; requestId?: string; stage?: { key: StageDot; label: string }; collapsed: boolean }
 export interface Graph { nodes: NodeBox[]; edges: Edge[]; lanes: Lane[]; coord: { x: number; y: number }; width: number; height: number; hiddenLanes: number }
 
 export const COORDINATOR = 'coordinator';
 
-/** Reserve the chevron, gaps and three header controls; expanded blocks follow only the task columns. */
-export const requestLaneWidth = (collapsed: boolean, columns: number, titleWidth: number, badgeWidth = 0): number =>
-  collapsed ? Math.ceil(titleWidth) + 108 + (badgeWidth ? Math.ceil(badgeWidth) + 20 : 0) : (Math.max(1, columns) - 1) * COL + NODE_W;
+/** Reserve the chevron, stage dot, gaps and three header controls; expanded blocks follow only the task columns. */
+export const requestLaneWidth = (collapsed: boolean, columns: number, titleWidth: number): number =>
+  collapsed ? Math.ceil(titleWidth) + 108 + STAGE_DOT : (Math.max(1, columns) - 1) * COL + NODE_W;
 
-export function layout(tasks: Task[], showFinished: boolean, requests: Request[] = [], collapsedRequests: ReadonlyMap<string, boolean> = new Map(), measureTitle: (title: string) => number = title => [...title].length * 8): Graph {
+/**
+ * `chatDropZone`: a task with a Request is being dragged, so show "From chat" even when empty
+ * as the place to drop it to clear its Request.
+ */
+export function layout(tasks: Task[], showFinished: boolean, requests: Request[] = [], collapsedRequests: ReadonlyMap<string, boolean> = new Map(), measureTitle: (title: string) => number = title => [...title].length * 8, chatDropZone = false): Graph {
   const byId = new Map(tasks.map(t => [t.id, t]));
   const requestsById = new Map(requests.map(r => [r.id, r]));
   const rootOf = (t: Task): Task => {
@@ -68,25 +76,27 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
   // Group into lanes.
   const sorted = [...tasks].sort((a, b) => a.seq - b.seq);
   const pipelineRoots = sorted.filter(t => !t.parentId && PIPELINE_KINDS.has(t.kind));
+  // Checking the docs opens the analyse → architect flow; alone it is upkeep, like compacting the decision log.
+  const docsOnly = pipelineRoots.every(t => t.kind === 'ingest');
+  const maintenance = (r: Task) => !r.parentId && (r.kind === 'compact' || (docsOnly && r.kind === 'ingest'));
   const pipeIndex = new Map(pipelineRoots.map((t, i) => [t.id, i]));
   const laneOf = new Map<string, string>();
   const laneTasks = new Map<string, Task[]>();
   const laneOrder: string[] = [];
   for (const t of sorted) {
     const r = rootOf(t);
-    const key = t.requestId ? `request:${t.requestId}` : r.adhoc ? CHAT : PIPELINE_KINDS.has(r.kind) && !r.parentId ? 'pipeline' : r.id;
+    const key = t.requestId ? `request:${t.requestId}` : r.adhoc ? CHAT : maintenance(r) ? MAINTENANCE : PIPELINE_KINDS.has(r.kind) && !r.parentId ? 'pipeline' : r.id;
     laneOf.set(t.id, key);
     if (!laneTasks.has(key)) { laneTasks.set(key, []); laneOrder.push(key); }
     laneTasks.get(key)!.push(t);
   }
-  // Keep a destination for clearing Requests even when all chat work is assigned.
-  const hasAssignedChat = sorted.some(t => t.adhoc && t.requestId);
-  if (!laneTasks.has(CHAT) && hasAssignedChat) {
+  // An empty "From chat" lane only appears while it is a drop destination.
+  if (!laneTasks.has(CHAT) && chatDropZone) {
     laneTasks.set(CHAT, []);
     laneOrder.push(CHAT);
   }
-  // Pipeline first, features in creation order, then newest Requests and unassigned chat work.
-  const rank = (k: string) => (k === 'pipeline' ? 0 : k === CHAT ? 3 : k.startsWith('request:') ? 2 : 1);
+  // Pipeline first, features in creation order, then newest Requests, unassigned chat work and upkeep.
+  const rank = (k: string) => (k === 'pipeline' ? 0 : k === CHAT ? 3 : k === MAINTENANCE ? 4 : k.startsWith('request:') ? 2 : 1);
   laneOrder.sort((a, b) => rank(a) - rank(b) || (rank(a) === 2 ? (requestsById.get(b.slice(8))?.seq ?? 0) - (requestsById.get(a.slice(8))?.seq ?? 0) : 0));
 
   const nodes: NodeBox[] = [];
@@ -100,25 +110,26 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     const list = laneTasks.get(key)!;
     const requestId = key.startsWith('request:') ? key.slice(8) : undefined;
     const request = requestId ? requestsById.get(requestId) : undefined;
-    const stageLabel = requestStageLabel(request?.stage ?? null);
+    const stage = requestId ? requestStageDot(request) : undefined;
     const done = list.filter(t => FINISHED.has(t.status)).length;
-    const finished = list.length > 0 && key !== 'pipeline' && !(key === CHAT && hasAssignedChat) && (request?.status === 'closed' || done === list.length);
+    const finished = list.length > 0 && key !== 'pipeline' && !(key === CHAT && chatDropZone) && (request?.status === 'closed' || done === list.length);
     if (finished && !showFinished) { hiddenLanes++; continue; }
-    const title = requestId ? `R${request?.seq ?? '?'} ${request?.title ?? requestId}` : key === 'pipeline' ? 'Pipeline' : key === CHAT ? 'From chat' : `T${list[0].seq} ${list[0].title}`;
+    const title = requestId ? `R${request?.seq ?? '?'} ${request?.title ?? requestId}` : key === 'pipeline' ? 'Pipeline' : key === CHAT ? 'From chat' : key === MAINTENANCE ? 'Maintenance' : `T${list[0].seq} ${list[0].title}`;
     const collapsed = !!requestId && (collapsedRequests.get(requestId) ?? finished);
     if (collapsed) {
-      const w = requestLaneWidth(true, 0, measureTitle(title), stageLabel ? measureTitle(stageLabel) : 0);
-      lanes.push({ id: key, requestId, stageLabel, title, x: LEFT, y, w, h: LANE_LABEL, done, total: list.length, finished, running: list.filter(t => t.status === 'running').length, collapsed });
+      const w = requestLaneWidth(true, 0, measureTitle(title));
+      lanes.push({ id: key, requestId, stage, title, x: LEFT, y, w, h: LANE_LABEL, done, total: list.length, finished, running: list.filter(t => t.status === 'running').length, collapsed });
       maxX = Math.max(maxX, LEFT + w);
       y += LANE_LABEL + LANE_GAP;
       continue;
     }
 
     const cols = new Map<number, Task[]>();
-    // Chat lane: newest first, so recent work stays near the top.
-    const ordered = key === CHAT ? [...list].reverse() : list;
+    // Chat and maintenance lanes: newest first, so recent work stays near the top.
+    const grid = GRID.has(key);
+    const ordered = grid ? [...list].reverse() : list;
     ordered.forEach((t, i) => {
-      const col = key === CHAT ? i % CHAT_COLS : key === 'pipeline' ? (pipeIndex.get(rootOf(t).id) ?? 0) + depthOf(t) : requestId ? requestDepth(t) : depthOf(t);
+      const col = grid ? i % CHAT_COLS : key === 'pipeline' ? (pipeIndex.get(rootOf(t).id) ?? 0) + depthOf(t) : requestId ? requestDepth(t) : depthOf(t);
       if (!cols.has(col)) cols.set(col, []);
       cols.get(col)!.push(t);
     });
@@ -131,9 +142,9 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
         maxX = Math.max(maxX, n.x + NODE_W);
       });
     }
-    const colCount = Math.max(key === CHAT ? CHAT_COLS : 1, ...[...cols.keys()].map(c => c + 1));
+    const colCount = Math.max(grid ? CHAT_COLS : 1, ...[...cols.keys()].map(c => c + 1));
     lanes.push({
-      id: key, requestId, stageLabel, collapsed, title,
+      id: key, requestId, stage, collapsed, title,
       x: LEFT, y, w: requestId ? requestLaneWidth(false, colCount, 0) : (colCount - 1) * COL + NODE_W, h: LANE_LABEL + (rows - 1) * ROW + NODE_H,
       done, total: list.length, finished, running: list.filter(t => t.status === 'running').length,
     });
@@ -168,7 +179,7 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
   const implied = (t: Task, from: string) => preds(t).some(p => p !== from && reaches(p, from));
   let prevPipe: string | null = null;
   for (const t of pipelineRoots) {
-    if (!visible(t.id)) continue;
+    if (!visible(t.id) || laneOf.get(t.id) !== 'pipeline') continue;
     add(prevPipe ?? COORDINATOR, t.id, prevPipe ? 'flow' : 'assign');
     prevPipe = t.id;
   }
@@ -177,7 +188,7 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     const hasPredecessor = [t.parentId, ...t.follows, ...t.deps].some(id => id && id !== t.id && byId.has(id));
     if (t.parentId && visible(t.parentId)) add(t.parentId, t.id, 'parent');
     // Chat work has one coordinator entry per chain, even when its predecessor is hidden.
-    else if (laneOf.get(t.id) !== 'pipeline' && (originOf(t) === 'plan' || !hasPredecessor)) add(COORDINATOR, t.id, 'assign');
+    else if (laneOf.get(t.id) !== 'pipeline' && laneOf.get(t.id) !== MAINTENANCE && (originOf(t) === 'plan' || !hasPredecessor)) add(COORDINATOR, t.id, 'assign');
     for (const d of t.deps) {
       if (!visible(d) || implied(t, d)) continue;
       if (laneOf.get(d) === 'pipeline' && laneOf.get(t.id) === 'pipeline') continue; // already drawn as flow
