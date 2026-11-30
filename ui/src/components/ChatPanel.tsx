@@ -2,9 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import { ArrowUp, Check, ChevronDown, ChevronRight, Download, FileText, Paperclip, PanelRightClose, PanelRightOpen, Pencil, Plus, RotateCcw, Square, Trash2, X, type LucideIcon } from 'lucide-react';
 import { api, clock, timeAgo, token } from '../api.ts';
 import type { LiveActivity, ProjectDetail, Plexus } from '../store.ts';
-import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project, Provider, Role, RunTiming, Task, TaskModelInfo, TokenUsage } from '../types.ts';
+import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project, Provider, Request, Role, RunTiming, Task, TaskModelInfo, TokenUsage } from '../types.ts';
 import { ContextMenu, Dot, Ic, label, Tokens, UsageBreakdown, fmtTokens } from '../ui.tsx';
-import { useStored } from '../layout.tsx';
+import { ComposerGrip, useDraft, useStored } from '../layout.tsx';
 import { COORDINATOR } from '../network/layout.ts';
 import { groupEvents, parsePlan, PlanCard, ToolGroup } from '../activity.tsx';
 import { effortsFor, shownModel, useModels } from '../models.tsx';
@@ -20,6 +20,7 @@ interface Props {
   tabs: string[];
   active: string;
   onActivate: (id: string) => void;
+  onOpen: (id: string) => void;
   onClose: (id: string) => void;
   onPin: () => void;
   onUnpin: () => void;
@@ -29,7 +30,7 @@ interface Props {
   resizer: ReactNode;
 }
 
-export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, onClose, onPin, onUnpin, onHide, onMouseEnter, onMouseLeave, resizer }: Props) {
+export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, onOpen, onClose, onPin, onUnpin, onHide, onMouseEnter, onMouseLeave, resizer }: Props) {
   const byId = new Map(detail.tasks.map(t => [t.id, t]));
   const onCoordinator = active === COORDINATOR || !byId.has(active);
   const current = s.sessions.find(x => x.id === s.sessionId);
@@ -52,14 +53,14 @@ export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, 
         tools={<>
           {mode === 'docked' && <button className="icon-btn" title="Auto-hide chat" aria-label="Auto-hide chat" onClick={onUnpin}><Ic i={PanelRightClose} /></button>}
           {mode === 'auto' && <button className="icon-btn" title="Keep chat open" aria-label="Keep chat open" onClick={onPin}><Ic i={PanelRightOpen} /></button>}
-          {mode === 'overlay' && <button className="icon-btn" title="Close chat" aria-label="Close chat" onClick={onHide}><Ic i={X} /></button>}
+          {mode === 'overlay' && <button className="icon-btn" title="Close chat" aria-label="Close chat" onClick={() => { s.leaveSession(); onHide(); }}><Ic i={X} /></button>}
         </>} />
       {onCoordinator
         ? <CoordinatorChat key={s.sessionId ?? ''} project={detail.project} accounts={s.accounts} sessionId={s.sessionId} messages={s.messages} thinking={s.sessionId ? s.thinking[s.sessionId] ?? null : null}
             live={s.sessionId ? s.live[s.sessionId] ?? null : null} onError={s.setError} reload={s.loadDetail} />
         : byId.get(active)!.kind === 'coordinator'
-          ? <CoordinatorRecord key={active} task={byId.get(active)!} origin={origin(byId.get(active))} />
-          : <AgentChat key={active} task={byId.get(active)!} origin={origin(byId.get(active))} info={detail.models?.[active]} accounts={s.accounts} logTick={s.logTick} onError={s.setError} reload={s.loadDetail} />}
+          ? <CoordinatorRecord key={active} task={byId.get(active)!} origin={origin(byId.get(active))} requests={s.requests} byId={byId} onOpen={onOpen} reload={s.loadDetail} onError={s.setError} />
+          : <AgentChat key={active} task={byId.get(active)!} origin={origin(byId.get(active))} requests={s.requests} byId={byId} onOpen={onOpen} info={detail.models?.[active]} accounts={s.accounts} logTick={s.logTick} onError={s.setError} reload={s.loadDetail} />}
     </aside>
   );
 }
@@ -80,7 +81,7 @@ function Conversations({ project, s, tabs, byId, active, viewing, onActivate, on
   // Choosing a conversation folds the list back to the one row naming it.
   const pick = (id: string) => { setDeleting(null); s.setSessionId(id); onActivate(COORDINATOR); setOpen(false); };
   const pickAgent = (id: string) => { onActivate(id); setOpen(false); };
-  const create = () => api<ChatSession>('POST', `/api/projects/${project.id}/chat-sessions`, {}).then(c => { s.loadSessions(); pick(c.id); }).catch(e => onError(e.message));
+  const create = () => s.createSession().then(c => pick(c.id)).catch(e => onError(e.message));
   const rename = (id: string, v: string) => {
     setRenaming(null);
     const t = v.trim();
@@ -375,7 +376,8 @@ function Elapsed({ since }: { since: number }) {
 }
 
 function CoordinatorChat({ project, accounts, sessionId, messages, thinking, live, onError, reload }: { project: Project; accounts: Account[]; sessionId: string | null; messages: ChatMessage[]; thinking: string | null; live: LiveActivity | null; onError: (e: string) => void; reload: () => void }) {
-  const [text, setText] = useState('');
+  const [text, setText] = useDraft(sessionId);
+  const box = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const uploads = useUploads(sessionId, onError);
   const [picking, setPicking] = useState(false);
@@ -455,7 +457,8 @@ function CoordinatorChat({ project, accounts, sessionId, messages, thinking, liv
             {x.progress < 1 && !x.error && <div className="upload-progress"><span style={{ width: `${Math.round(x.progress * 100)}%` }} /></div>}
             <button aria-label={`Remove ${x.file.name}`} onClick={() => uploads.remove(x.key)}><Ic i={X} size={14} /></button>
           </div>))}</div>}
-        <textarea value={text} rows={3} placeholder="Message the coordinator" onChange={e => setText(e.target.value)}
+        <ComposerGrip box={box} />
+        <textarea ref={box} value={text} rows={3} placeholder="Message the coordinator" onChange={e => setText(e.target.value)}
           onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); uploads.add(files); } }}
           onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
         <div className="composer-bar">
@@ -682,8 +685,26 @@ const FromChat = ({ origin }: { origin: Origin }) => origin && (
   <span><button className="link-btn" title="Open the chat this came from" onClick={origin.open}>From chat: {origin.title}</button></span>
 );
 
+/** Chat work without a Request can become one: it moves there with its review and fix sub-tasks. */
+function TaskLinks({ task, requests, byId, onOpen, reload, onError }: { task: Task; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; reload: () => void; onError: (e: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  const previous = task.follows.map(id => byId.get(id)).filter((t): t is Task => !!t);
+  const request = requests.find(r => r.id === task.requestId);
+  const standalone = !task.requestId && task.adhoc && !task.parentId;
+  if (!previous.length && !request && !standalone) return null;
+  const promote = () => {
+    setBusy(true);
+    api('POST', `/api/tasks/${task.id}/request`, {}).then(reload).catch(e => onError(e.message)).finally(() => setBusy(false));
+  };
+  return <div className="agent-meta">
+    {previous.length > 0 && <span>Builds on {previous.map(p => <button key={p.id} className="link-btn" onClick={() => onOpen(p.id)}>T{p.seq}</button>)}</span>}
+    {request && <span>Request R{request.seq} · {request.title}</span>}
+    {standalone && <span><button className="link-btn" disabled={busy} title="Move this task into a Request of its own, to add a charter, follow-ups and acceptance" onClick={promote}>Create Request</button></span>}
+  </div>;
+}
+
 /** Work the coordinator did itself: its commit message and the files it changed. There is no agent run to show. */
-function CoordinatorRecord({ task, origin }: { task: Task; origin: Origin }) {
+function CoordinatorRecord({ task, origin, requests, byId, onOpen, reload, onError }: { task: Task; origin: Origin; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; reload: () => void; onError: (e: string) => void }) {
   const body = task.description.split(/\r?\n/).slice(1).join('\n').trim();
   return (
     <div className="chat agent">
@@ -692,6 +713,7 @@ function CoordinatorRecord({ task, origin }: { task: Task; origin: Origin }) {
         <div className="agent-meta">
           <span>Coordinator edit</span><span>{timeAgo(task.updatedAt)}</span><FromChat origin={origin} />
         </div>
+        <TaskLinks task={task} requests={requests} byId={byId} onOpen={onOpen} reload={reload} onError={onError} />
       </header>
       <div className="stream record">
         {body && <Markdown className="record-body" text={body} />}
@@ -702,9 +724,10 @@ function CoordinatorRecord({ task, origin }: { task: Task; origin: Origin }) {
   );
 }
 
-function AgentChat({ task, origin, info, accounts, logTick, onError, reload }: { task: Task; origin: Origin; info: TaskModelInfo | undefined; accounts: Account[]; logTick: number; onError: (e: string) => void; reload: () => void }) {
+function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTick, onError, reload }: { task: Task; origin: Origin; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; info: TaskModelInfo | undefined; accounts: Account[]; logTick: number; onError: (e: string) => void; reload: () => void }) {
   const [runs, setRuns] = useState<RunTurns[] | null>(null);
-  const [text, setText] = useState('');
+  const [text, setText] = useDraft(`task:${task.id}`);
+  const box = useRef<HTMLTextAreaElement>(null);
   const [picking, setPicking] = useState(false);
   const closePicker = useCallback(() => setPicking(false), []);
   const catalog = useModels();
@@ -772,6 +795,7 @@ function AgentChat({ task, origin, info, accounts, logTick, onError, reload }: {
           <FromChat origin={origin} />
           {total && <span><TokenStat total={total} runs={(runs ?? []).filter(x => x.usage).length} run={lastRun?.usage} /></span>}
         </div>
+        <TaskLinks task={task} requests={requests} byId={byId} onOpen={onOpen} reload={reload} onError={onError} />
       </header>
 
       <div className="stream" ref={follow.ref} onScroll={follow.onScroll}>
@@ -835,7 +859,8 @@ function AgentChat({ task, origin, info, accounts, logTick, onError, reload }: {
 
       <div className="composer">
         {picking && info && <AgentPicker task={task} info={info} accounts={accounts} catalog={catalog} onError={onError} reload={reload} onClose={closePicker} />}
-        <textarea value={text} rows={3}
+        <ComposerGrip box={box} />
+        <textarea ref={box} value={text} rows={3}
           placeholder={finished ? 'More work or a question for this agent (it continues its own conversation)' : task.status === 'blocked' ? 'Answer the agent, it waits for this' : 'Message for this agent, delivered with its next run'}
           onChange={e => setText(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
         <div className="composer-bar">

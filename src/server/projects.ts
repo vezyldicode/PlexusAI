@@ -128,6 +128,7 @@ export function deleteProject(id: string): void {
   db.prepare('DELETE FROM tasks WHERE project_id = ?').run(id);
   db.prepare('DELETE FROM messages WHERE project_id = ?').run(id);
   deleteProjectSessions(id);
+  db.prepare('DELETE FROM requests WHERE project_id = ?').run(id);
   db.prepare('DELETE FROM events WHERE project_id = ?').run(id);
   db.prepare('DELETE FROM projects WHERE id = ?').run(id);
 }

@@ -175,18 +175,26 @@ export async function pruneTaskBranches(repo: string, base: string, keep: Set<st
   return deleted;
 }
 
-/** Merge a task branch into the main branch inside the main checkout. */
-export async function mergeBranch(repo: string, mainBranch: string, branch: string, message: string): Promise<{ ok: boolean; conflict: boolean; detail: string }> {
+export interface MergeResult { ok: boolean; conflict: boolean; detail: string; droppedPaths?: string[] }
+
+/** Prepare the filtered merge away from the user's files, then advance their branch. */
+export async function mergeBranch(repo: string, mainBranch: string, branch: string, message: string): Promise<MergeResult> {
   const cur = await gitOk(repo, 'rev-parse', '--abbrev-ref', 'HEAD');
   if (cur !== mainBranch) {
     const co = await git(repo, 'checkout', mainBranch);
     if (co.code !== 0) return { ok: false, conflict: false, detail: `cannot checkout ${mainBranch}: ${co.stderr}` };
   }
-  const r = await git(repo, ...identity(), 'merge', '--no-ff', '--no-edit', '-m', message, branch);
-  if (r.code === 0) return { ok: true, conflict: false, detail: r.stdout };
-  const conflict = /CONFLICT|Automatic merge failed/i.test(r.stdout + r.stderr);
-  await git(repo, 'merge', '--abort');
-  return { ok: false, conflict, detail: (r.stdout + r.stderr).slice(0, 2000) };
+  const tmp = mkdtempSync(join(resolve(repo, await gitOk(repo, 'rev-parse', '--git-common-dir')), 'plexus-merge-'));
+  const wt = join(tmp, 'integration');
+  try {
+    const m = await mergeDetached(repo, wt, await gitOk(repo, 'rev-parse', 'HEAD'), branch, message);
+    if (!m.ok || !m.head) return m;
+    const r = await git(repo, 'merge', '--ff-only', m.head);
+    return r.code === 0 ? m : { ok: false, conflict: false, detail: (r.stdout + r.stderr).slice(0, 2000) };
+  } finally {
+    await removeWorktree(repo, wt);
+    rmdirSync(tmp);
+  }
 }
 
 // ---------------- working without commits on the user's branches ----------------
@@ -306,7 +314,7 @@ async function mergeFile(repo: string, from: string, to: string, path: string): 
  * Merge `branch` into the commit `base` inside Plexus's own integration worktree (detached HEAD), never in the user's
  * checkout. Returns the merge commit; the caller moves its hidden ref there.
  */
-export async function mergeDetached(repo: string, wt: string, base: string, branch: string, message: string): Promise<{ ok: boolean; conflict: boolean; detail: string; head?: string }> {
+export async function mergeDetached(repo: string, wt: string, base: string, branch: string, message: string): Promise<MergeResult & { head?: string }> {
   // A folder whose link to the repo cannot be repaired holds nothing of value (Plexus's own scratch worktree): rebuild it.
   if (existsSync(wt) && !(await repairWorktree(repo, wt))) await removeWorktree(repo, wt);
   if (!existsSync(wt)) await addWorktree(repo, wt, { detachAt: base });
@@ -316,8 +324,19 @@ export async function mergeDetached(repo: string, wt: string, base: string, bran
     if (co.code !== 0) return { ok: false, conflict: false, detail: `cannot prepare the integration worktree: ${co.stderr}` };
     await git(wt, 'clean', '-fdq');
   }
-  const r = await git(wt, ...identity(), 'merge', '--no-ff', '--no-edit', '-m', message, branch);
-  if (r.code === 0) return { ok: true, conflict: false, detail: r.stdout, head: await gitOk(wt, 'rev-parse', 'HEAD') };
+  const r = await git(wt, ...identity(), 'merge', '--no-ff', '--no-commit', branch);
+  if (await revParse(wt, 'MERGE_HEAD')) {
+    // Ignored files can still be force-added by an agent. Remove them from the index only, including conflicts.
+    const droppedPaths = [...new Set((await gitOk(wt, 'ls-files', '-z', '--', '.plexus', '.plexus-task')).split('\0').filter(Boolean))];
+    await gitOk(wt, 'rm', '-r', '-f', '--cached', '--ignore-unmatch', '--', '.plexus', '.plexus-task');
+    if (!(await gitOk(wt, 'diff', '--name-only', '--diff-filter=U')).trim()) {
+      await gitOk(wt, ...identity(), 'commit', '--no-edit', '-m', message);
+      return {
+        ok: true, conflict: false, head: await gitOk(wt, 'rev-parse', 'HEAD'), droppedPaths,
+        detail: r.stdout + (droppedPaths.length ? `\nDropped local Plexus paths from merge: ${droppedPaths.join(', ')}` : ''),
+      };
+    }
+  } else if (r.code === 0) return { ok: true, conflict: false, detail: r.stdout, head: await gitOk(wt, 'rev-parse', 'HEAD') };
   const conflict = /CONFLICT|Automatic merge failed/i.test(r.stdout + r.stderr);
   await git(wt, 'merge', '--abort');
   return { ok: false, conflict, detail: (r.stdout + r.stderr).slice(0, 2000) };

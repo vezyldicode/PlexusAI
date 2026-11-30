@@ -142,11 +142,48 @@ export interface Project {
   createdAt: string;
 }
 
-export type TaskKind = 'ingest' | 'architect' | 'plan' | 'build' | 'fix' | 'review' | 'integrate' | 'qa' | 'evaluate' | 'compact' | 'solo' | 'custom'
+export type TaskKind = 'ingest' | 'architect' | 'plan' | 'checkpoint' | 'build' | 'fix' | 'review' | 'integrate' | 'qa' | 'evaluate' | 'compact' | 'solo' | 'custom'
   /** Work the coordinator did itself (edited the project folder or merged its worktree): recorded as a finished task. */
   | 'coordinator';
 /** `blocked`: the agent said it cannot go on without the user (an answer, a decision, a change of input); never retried by itself. */
 export type TaskStatus = 'pending' | 'running' | 'interrupted' | 'in_review' | 'done' | 'failed' | 'cancelled' | 'blocked';
+
+export interface Request {
+  id: string;
+  projectId: string;
+  seq: number;
+  title: string;
+  status: 'open' | 'closed';
+  stage: RequestStage;
+  /** Charter: the end result this Request must reach, instructions for its agents, and verifiable done-when criteria. */
+  objective: string;
+  brief: string;
+  doneWhen: string[];
+  /** Who wrote the charter last: the user (the coordinator then leaves it alone) or the coordinator; null = none yet. */
+  charterBy: 'user' | 'coordinator' | null;
+  /** When the charter last changed (a resumed agent gets it again only after that). */
+  charterAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export type RequestCharter = { objective?: string; brief?: string; doneWhen?: string[] };
+export type RequestStage = 'open' | 'ready' | 'verifying' | 'awaiting' | 'accepted' | 'rework' | null;
+export type ReviewVerdict = 'accepted' | 'rejected' | 'closed_unverified';
+export type RequestReviewCriterion = NonNullable<AgentResult['evaluation']>['criteria'][number] & { text: string };
+export interface RequestReview {
+  id: number;
+  requestId: string;
+  round: number;
+  taskId: string;
+  criteria: RequestReviewCriterion[];
+  report: string;
+  verdict: ReviewVerdict | null;
+  feedback: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
 
 export interface Task {
   id: string;
@@ -159,6 +196,9 @@ export interface Task {
   status: TaskStatus;
   deps: string[];
   parentId: string | null;
+  requestId: string | null;
+  /** Earlier tasks whose results this work builds on (set by the coordinator or inferred from files at merge). */
+  follows: string[];
   branch: string | null;
   worktree: string | null;
   priority: number;
@@ -312,6 +352,7 @@ export interface ChatMessage {
 export interface ChatSession {
   id: string;
   projectId: string;
+  requestId: string | null;
   title: string;
   archived: boolean;
   unread: number;
@@ -374,6 +415,7 @@ export const FollowUpTaskSchema = z.object({
   description: z.string().default(''),
   role: z.string().default('implementer'),
   depends_on: z.array(z.string()).default([]),
+  follows: z.array(z.string()).optional(),
   acceptance: z.array(z.string()).default([]),
   paths: z.array(z.string()).default([]),
   ac_ids: z.array(z.string()).default([]),
@@ -411,6 +453,14 @@ export const AgentResultSchema = z.object({
   codemap: z.string().optional(),
   // planner
   tasks: z.array(FollowUpTaskSchema).optional(),
+  lead: z.object({
+    decision: z.enum(['continue', 'adjust', 'escalate']),
+    update_tasks: z.array(z.object({ id: z.string(), description: z.string() })).optional(),
+    cancel_tasks: z.array(z.string()).optional(),
+    add_tasks: z.array(FollowUpTaskSchema).optional(),
+    messages: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
+    reason: z.string(),
+  }).optional(),
   // reviewer
   review: z.object({ verdict: z.enum(['approve', 'changes_requested']), comments: z.array(z.string()).default([]) }).optional(),
   // evaluator
@@ -428,13 +478,32 @@ export type AgentResult = z.infer<typeof AgentResultSchema>;
 
 // ---------------- Coordinator contract ----------------
 
+/** A Request charter as the coordinator writes it (done_when: 2-5 verifiable criteria). */
+const CharterSchema = z.object({ objective: z.string(), brief: z.string().optional(), done_when: z.array(z.string()).optional() });
+/**
+ * `request`: "R3", "new" or "none" (standalone); omitted = the Request of the followed work, else the chat's default,
+ * else a new one when it follows standalone work, else none. `charter` and `request_title` apply only to a new Request
+ * (or `charter` to one without a charter yet).
+ */
+const requestWorkFields = { request: z.string().optional(), follows: z.union([z.string(), z.array(z.string())]).optional(), charter: CharterSchema.optional(), request_title: z.string().optional() };
+
 export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('pause') }),
   z.object({ type: z.literal('resume') }),
   z.object({ type: z.literal('stop') }),
-  z.object({ type: z.literal('add_task'), title: z.string(), description: z.string().default(''), role: z.string().default('implementer'), depends_on: z.array(z.string()).default([]), priority: z.number().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('plan_request'), request: z.string() }),
+  z.object({ type: z.literal('resume_request'), request: z.string() }),
+  z.object({ type: z.literal('add_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), role: z.string().default('implementer'), depends_on: z.array(z.string()).default([]), priority: z.number().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
   // `fresh`: start a new agent even when the last single agent could continue (its conversation is small and recent).
-  z.object({ type: z.literal('solo_task'), title: z.string(), description: z.string().default(''), account: z.string().optional(), fresh: z.boolean().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('solo_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), account: z.string().optional(), fresh: z.boolean().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('set_request_charter'), request: z.string(), ...CharterSchema.shape, force: z.boolean().optional() }),
+  z.object({ type: z.literal('close_request'), request: z.string() }),
+  z.object({ type: z.literal('verify_request'), request: z.string() }),
+  z.object({ type: z.literal('accept_request'), request: z.string() }),
+  z.object({ type: z.literal('reject_request'), request: z.string(), feedback: z.string().refine(s => !!s.trim(), 'feedback is required') }),
+  z.object({ type: z.literal('reopen_request'), request: z.string() }),
+  z.object({ type: z.literal('move_task'), task_id: z.string(), request: z.string() }),
+  z.object({ type: z.literal('set_session_request'), request: z.string() }),
   z.object({ type: z.literal('cancel_task'), task_id: z.string() }),
   z.object({ type: z.literal('retry_task'), task_id: z.string() }),
   z.object({ type: z.literal('reprioritize'), task_id: z.string(), priority: z.number() }),
@@ -450,7 +519,7 @@ export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   // Remove directives whose text contains `match` (case-insensitive).
   z.object({ type: z.literal('remove_directive'), match: z.string() }),
   // Give more work to the agent that did `task_id`, in its own conversation and worktree (no fresh context).
-  z.object({ type: z.literal('continue_task'), task_id: z.string(), title: z.string().default(''), instructions: z.string(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('continue_task'), ...requestWorkFields, task_id: z.string(), title: z.string().default(''), instructions: z.string(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
   // A message for the agent of `task_id`: delivered at the start of its next run (a running task gets it when its turn ends).
   z.object({ type: z.literal('send_message'), task_id: z.string(), text: z.string(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
 ]);

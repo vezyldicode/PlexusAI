@@ -289,16 +289,53 @@ body.resizing .net { pointer-events: none; }
 .net-edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
 .lane-bg { fill: rgba(var(--ink-rgb), 0.015); stroke: var(--line); stroke-width: 1; }
 .lane-bg.live { stroke: rgba(var(--accent-rgb), 0.2); }
+.lane-drop { position: absolute; border: 1px solid transparent; border-radius: 14px; }
+.lane-drop.target { border-color: var(--accent); background: rgba(var(--accent-rgb), 0.08); }
+.lane-title.target .lane-name { color: var(--accent); }
 .edge path { fill: none; stroke: rgba(var(--ink-rgb), 0.16); stroke-width: 1.25; transition: stroke var(--fast) var(--ease); }
-.edge.e-dep path { stroke-dasharray: 3 4; }
+/* Every link is the same plain line; coordinator assignments are fainter. A running task shows only on its card and the moving signal. */
 .edge.e-assign path { stroke: rgba(var(--ink-rgb), 0.1); }
-.edge.sel path { stroke: rgba(var(--ink-rgb), 0.4); }
-.edge.live path { stroke: rgba(var(--accent-rgb), 0.55); }
+.edge.sel path { stroke: rgba(var(--ink-rgb), 0.45); }
 .signal { fill: var(--accent); }
 
-.lane-title { position: absolute; display: flex; align-items: baseline; gap: 8px; height: 20px; font-size: 12px; white-space: nowrap; }
+.lane-title { position: absolute; display: flex; align-items: center; gap: 8px; height: 24px; font-size: 12px; white-space: nowrap; cursor: default; }
 .lane-name { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; }
 .lane-meta { color: var(--muted); }
+/* Request stage: filled once the work is done, a ring while it is still open; colors follow the task dots. */
+.stage-dot.st-open { background: transparent; box-shadow: inset 0 0 0 1.5px var(--muted); }
+.stage-dot.st-ready { background: transparent; box-shadow: inset 0 0 0 1.5px var(--accent); }
+.stage-dot.st-verifying { background: var(--accent); }
+.stage-dot.st-awaiting { background: var(--warn); }
+.stage-dot.st-rework { background: var(--bad); }
+.stage-dot.st-accepted { background: var(--text-2); }
+.stage-dot.st-closed { background: var(--muted); opacity: 0.6; }
+.lane-toggle { display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex: 1; min-width: 0; height: 24px; padding: 0; border: 0; background: none; box-shadow: none; color: var(--text-2); font: inherit; text-align: left; white-space: nowrap; cursor: pointer; }
+.lane-toggle > span { overflow: hidden; text-overflow: ellipsis; }
+.lane-toggle > svg { flex-shrink: 0; }
+.lane-toggle[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.lane-toggle:hover { color: var(--text); background: none; }
+.lane-actions { display: flex; flex-shrink: 0; gap: 4px; margin-left: auto; }
+.lane-actions .icon-btn { width: 24px; height: 24px; padding: 0; border: 0; background: none; color: var(--muted); }
+.lane-actions .icon-btn:hover, .lane-actions .icon-btn[aria-expanded="true"] { color: var(--text); background: var(--raised); }
+.lane-title.menu-open { z-index: 5; }
+.lane-session-menu { position: absolute; top: 28px; right: 0; display: flex; flex-direction: column; min-width: 208px; max-width: 320px; max-height: 240px; overflow: auto; padding: 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); }
+.lane-session-menu button { display: block; flex-shrink: 0; padding: 6px 8px; border: 0; background: none; box-shadow: none; text-align: left; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lane-session-menu button:hover { background: var(--raised); }
+.lane-session-menu > span { padding: 6px 8px; color: var(--muted); }
+.lane-actions .icon-btn.faint { opacity: 0.55; }
+.lane-charter { position: absolute; top: 28px; right: 0; display: flex; flex-direction: column; gap: 8px; width: 320px; max-height: 65vh; overflow-y: auto; white-space: normal; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); cursor: default; }
+.lane-charter-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.lane-charter label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.lane-charter textarea { font-size: 12px; color: var(--text); }
+.lane-charter-foot { display: flex; justify-content: flex-end; }
+.request-acceptance { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; font-size: 12px; line-height: 18px; }
+.acceptance-actions { display: flex; gap: 8px; }
+.request-acceptance form { display: flex; flex-direction: column; gap: 8px; }
+.acceptance-review { border-top: 1px solid var(--line); padding-top: 8px; }
+.acceptance-review summary { cursor: pointer; color: var(--text-2); }
+.acceptance-criteria { padding-left: 16px; }
+.acceptance-criteria li + li { margin-top: 8px; }
+.acceptance-feedback { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .node {
   position: absolute; display: flex; flex-direction: column; justify-content: center; gap: 4px; align-items: stretch;
@@ -445,7 +482,14 @@ body.resizing .net { pointer-events: none; }
 .typing.live span { background: var(--accent); }
 @keyframes blink { 50% { opacity: 0.25; } }
 
-.composer { padding: 12px 16px 16px; border-top: 1px solid var(--line); flex: none; }
+.composer { position: relative; padding: 12px 16px 16px; border-top: 1px solid var(--line); flex: none; }
+/* Drag the top edge of the composer to resize the message box; the hairline lights up like the panel resizers. */
+.composer-grip { position: absolute; top: -4px; left: 0; right: 0; height: 8px; z-index: 2; cursor: ns-resize; touch-action: none; }
+.composer-grip::after { content: ''; position: absolute; left: 0; right: 0; top: 3px; height: 2px; background: transparent; transition: background-color var(--fast) var(--ease); }
+.composer-grip:hover::after, .composer-grip:focus-visible::after { background: var(--line-strong); }
+.composer-grip.drag::after { background: var(--accent); }
+.composer-grip:focus-visible { outline: none; }
+body.resizing-rows { cursor: ns-resize; user-select: none; }
 .composer textarea { resize: none; background: var(--card); }
 .chat-images { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
 .chat-images img { width: 72px; height: 72px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); }

@@ -22,6 +22,7 @@ async function api(method: string, path: string, body?: unknown): Promise<any> {
 
 const obj = (props: Record<string, unknown> = {}, required: string[] = []) => ({ type: 'object', properties: props, required, additionalProperties: false });
 const str = (description: string) => ({ type: 'string', description });
+const FOLLOWS = { type: 'array', items: { type: 'string' }, description: 'earlier tasks this edit fixes or changes (e.g. ["T15"]): it joins their Request, or groups standalone ones with it into a new Request' };
 const P = encodeURIComponent(PROJECT);
 
 const STEP_STATUS = ['pending', 'in_progress', 'completed'];
@@ -44,7 +45,7 @@ const all: Tool[] = [
   },
   {
     name: 'plexus_status', description: 'Project status: phase, tasks (status, account, paths, errors), accounts and quota, recent events.',
-    inputSchema: obj(), call: async () => (await api('GET', `/api/projects/${P}/status-digest`)).text,
+    inputSchema: obj(), call: async () => (await api('GET', `/api/projects/${P}/status-digest${SESSION ? `?session=${encodeURIComponent(SESSION)}` : ''}`)).text,
   },
   {
     name: 'plexus_task', description: 'One task: description, result (summary, evaluation, issues), error, runs with tokens and log paths, worktree, branch, lane.',
@@ -61,7 +62,7 @@ const all: Tool[] = [
     },
   },
   {
-    name: 'plexus_action', description: 'Apply one Plexus action, the same JSON as the OUTPUT action list (solo_task, continue_task, send_message, assign_account, cancel_task, retry_task, add_directive, remove_directive, record_decision, set_goal, pause, resume, stop, add_task, replan, update_task, reprioritize).',
+    name: 'plexus_action', description: 'Apply one Plexus action from the OUTPUT action list, including task work and close_request, reopen_request, move_task, set_session_request.',
     inputSchema: obj({ action: { type: 'object', description: 'e.g. {"type":"continue_task","task_id":"T5","instructions":"..."}' } }, ['action']),
     call: async a => (await api('POST', `/api/projects/${P}/actions`, { actions: [a.action], sessionId: SESSION, by: 'coordinator' })).applied.join('\n'),
   },
@@ -71,8 +72,8 @@ const all: Tool[] = [
   },
   {
     name: 'plexus_main_commit', description: 'Finish your edits in the main checkout and let merges continue. The edits stay uncommitted for the user to review (Plexus commits them only when auto-commit is on in Settings).',
-    inputSchema: obj({ message: str('what you changed (used as the commit message only with auto-commit on)') }, ['message']),
-    call: async a => (await api('POST', `/api/projects/${P}/main/commit`, { message: a.message, sessionId: SESSION })).text,
+    inputSchema: obj({ message: str('what you changed (used as the commit message only with auto-commit on)'), follows: FOLLOWS }, ['message']),
+    call: async a => (await api('POST', `/api/projects/${P}/main/commit`, { message: a.message, follows: a.follows, sessionId: SESSION })).text,
   },
   {
     name: 'plexus_workspace', description: 'Your own git worktree (an internal branch of this chat only) for larger changes; returns its path.',
@@ -80,8 +81,8 @@ const all: Tool[] = [
   },
   {
     name: 'plexus_workspace_merge', description: 'Merge your worktree through the merge queue; the result reaches the project folder as uncommitted changes (committed on the branch only with auto-commit on).',
-    inputSchema: obj({ message: str('what the change does') }, ['message']),
-    call: async a => (await api('POST', `/api/projects/${P}/coordinator-workspace/merge`, { message: a.message, sessionId: SESSION })).text,
+    inputSchema: obj({ message: str('what the change does'), follows: FOLLOWS }, ['message']),
+    call: async a => (await api('POST', `/api/projects/${P}/coordinator-workspace/merge`, { message: a.message, follows: a.follows, sessionId: SESSION })).text,
   },
 ];
 

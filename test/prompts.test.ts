@@ -183,7 +183,7 @@ test('each coordinator instruction is said once', () => {
   // OUTPUT lists the actions, one per line.
   const out = buildCoordinatorSystem(p, role, true).split('# OUTPUT')[1].split('Action types:\n')[1];
   const lines = out.trim().split('\n');
-  assert.equal(lines.length, 17);
+  assert.equal(lines.length, 25);
   for (const l of lines) assert.equal(count(l, /\{"type":/), 1, l);
 });
 
@@ -301,5 +301,36 @@ test('a result file mangled by a code page loses to the copy in the reply', () =
   writeFileSync(join(wt, '.plexus-task', 'result.json'), JSON.stringify({ status: 'partial', summary: '?? ki?m ch?ng l?i' }));
   const r = readResult(wt, 'done\n```json\n{"status":"partial","summary":"Đã kiểm chứng lại"}\n```');
   assert.equal(r!.summary, 'Đã kiểm chứng lại');
+});
+
+test('a task of a Request gets its charter and sibling tasks; a resumed one only after the charter changes', async () => {
+  const { createRequest, setCharter } = await import('../src/server/requests.ts');
+  const { writeContextFiles } = await import('../src/server/context.ts');
+  const p = project();
+  const lone = createTask(p.id, { title: 'No request', role: 'solo', kind: 'solo' });
+  assert.doesNotMatch(buildTaskPrompt(p, lone, getRole('solo'), account, '', []), /# REQUEST/);
+  const r = createRequest(p.id, { title: 'Auto-click' });
+  setCharter(r.id, { objective: 'Integrated auto-click works', brief: 'Keep the existing hotkeys', doneWhen: ['clicks at 10 Hz', 'stops on Esc'] }, 'coordinator');
+  const sibling = createTask(p.id, { title: 'Hotkey parser', role: 'implementer', kind: 'build', requestId: r.id });
+  const t = createTask(p.id, { title: 'Click loop', role: 'solo', kind: 'solo', requestId: r.id });
+  const { prompt } = buildTaskParts(p, t, getRole('solo'), account, '', []);
+  assert.match(prompt, /# REQUEST R1: Auto-click[\s\S]*Integrated auto-click works[\s\S]*Keep the existing hotkeys[\s\S]*- D1\. clicks at 10 Hz\n- D2\. stops on Esc/);
+  assert.match(prompt, /keep it aligned with the objective/);
+  assert.match(prompt, new RegExp(`- T${sibling.seq} \\[pending\\] Hotkey parser`));
+  assert.doesNotMatch(prompt, new RegExp(`- T${t.seq} \\[`), 'the task itself is not listed');
+  assert.ok(prompt.indexOf('# REQUEST') < prompt.indexOf('# TASK'));
+  const wt = join(root, `wt-${t.seq}`);
+  writeContextFiles(p, wt, t);
+  assert.match(readFileSync(join(wt, '.plexus-task/context/request.md'), 'utf8'), /Integrated auto-click works/);
+
+  // Resumed after the charter was written: not sent again; after a change: sent again.
+  updateTask(t.id, { cliUsedAt: new Date(Date.now() + 60_000).toISOString(), attempts: 1 });
+  assert.doesNotMatch(buildResumePrompt(p, getTask(t.id)!, getRole('solo'), ''), /# REQUEST/);
+  updateTask(t.id, { cliUsedAt: '2000-01-01T00:00:00.000Z' });
+  assert.match(buildResumePrompt(p, getTask(t.id)!, getRole('solo'), ''), /# REQUEST R1[\s\S]*charter of this Request changed/);
+  // A Request without a charter still names its purpose by its title.
+  const bare = createRequest(p.id, { title: 'Prompt tuning' });
+  const u = createTask(p.id, { title: 'Tune', role: 'solo', kind: 'solo', requestId: bare.id });
+  assert.match(buildTaskPrompt(p, u, getRole('solo'), account, '', []), /# REQUEST R2: Prompt tuning[\s\S]*No charter written yet/);
 });
 }

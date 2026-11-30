@@ -2,7 +2,10 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import { join, relative } from 'node:path';
 import type { Account, AgentResult, Project, Task } from '../shared/types.ts';
 import { listAccounts, releaseCooldowns } from './accounts.ts';
-import { setControlSession } from './chat.ts';
+import { mustSession, setControlSession, updateSession } from './chat.ts';
+import { getRequest, reopenRequest } from './requests.ts';
+import { requestForFollowUp } from './request-grouping.ts';
+import { finishRequestEvaluation, refreshRequests, verdict, verifyRequest } from './request-acceptance.ts';
 import { getDb, now } from './db.ts';
 import { bus } from './events.ts';
 import {
@@ -14,9 +17,11 @@ import { ACTIVE, createTask, getTask, listTasks, pathsOverlap, runnableTasks, se
 import { changedLines, deleteBranchIfMerged, git, hasCommitsAhead, pruneTaskBranches, removeWorktree } from './util/git.ts';
 import { baseRef, commitsSince, conflictNotice, FOLDER_SYNC_BRANCH, mergeIntoBase, onFolderConflict, prepareProjectRepo, type MergeOutcome, type SyncResult } from './checkout.ts';
 import { CONTEXT_DIR } from './context.ts';
+import { branchFiles, inferFollows, mergeHistory } from './follows.ts';
 import { running, runAttempt, writesCode, type AttemptOutcome } from './worker.ts';
 import { appConfig } from './config.ts';
 import { attachmentNote, copyTaskAttachments, validateTaskAttachments } from './attachments.ts';
+import { createPlannedTasks, finishLead, leadHolds, refreshLeads, resumeLead } from './request-lead.ts';
 
 const UNAVAILABLE = new Set(['limited', 'transient', 'needs_login', 'blocked', 'disabled']);
 const INDEPENDENT_KINDS = new Set(['review', 'evaluate']);
@@ -53,7 +58,7 @@ export function scanDocs(root: string): { files: string[]; chars: number } {
 const minGoalChars = () => appConfig().minGoalChars;
 const minDocChars = () => appConfig().minDocChars;
 
-export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccounts()): Account | null {
+export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccounts(), projectTasks?: Task[]): Account | null {
   const role = getRole(t.role);
   const nowIso = now();
   let cands = accounts.filter(a => a.enabled && !UNAVAILABLE.has(a.state) && (a.running ?? 0) < a.maxConcurrency
@@ -63,12 +68,17 @@ export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccou
   // role.providers is a preference order; unless the role says onlyListed, any account can take any role when needed.
   if (role.onlyListed && role.providers.length) cands = cands.filter(a => role.providers.includes(a.provider));
   const author = t.authorAccountId ? accounts.find(a => a.id === t.authorAccountId) : null;
-  if (INDEPENDENT_KINDS.has(t.kind) && author) {
-    const others = cands.filter(a => a.id !== author.id);
+  const authors = new Set([t.authorAccountId]);
+  if (t.kind === 'evaluate' && t.requestId) {
+    for (const task of projectTasks ?? listTasks(p.id))
+      if (task.requestId === t.requestId && task.kind !== 'evaluate') authors.add(task.authorAccountId ?? task.lastAccountId);
+  }
+  if (INDEPENDENT_KINDS.has(t.kind) && [...authors].some(Boolean)) {
+    const others = cands.filter(a => !authors.has(a.id));
     if (others.length) cands = others;
     else {
       // Another usable account exists but is busy/cooling down: wait for it a while before reviewing one's own work.
-      const otherExists = accounts.some(a => a.id !== author.id && a.enabled && !['needs_login', 'blocked', 'disabled'].includes(a.state));
+      const otherExists = accounts.some(a => !authors.has(a.id) && a.enabled && !['needs_login', 'blocked', 'disabled'].includes(a.state));
       const ageMin = (Date.now() - Date.parse(t.createdAt)) / 60_000;
       if (otherExists && ageMin < p.settings.independentReviewWaitMin) return null;
     }
@@ -229,14 +239,30 @@ export class Orchestrator {
   retryTask(id: string) {
     const t = getTask(id);
     if (!t) throw new Error('no such task');
+    if (t.role === 'lead' && t.requestId) resumeLead(t.requestId);
     setStatus(id, 'pending', { attempts: 0, error: null });
     void this.tick();
+  }
+
+  verifyRequest(id: string) {
+    const task = verifyRequest(id);
+    void this.tick();
+    return task;
+  }
+
+  acceptRequest(id: string) { return verdict(id, 'accepted'); }
+
+  rejectRequest(id: string, feedback: string) {
+    const r = verdict(id, 'rejected', feedback);
+    void this.tick();
+    return r;
   }
 
   /** A message for a task's agent: delivered with its next run (a blocked task is woken up by it). */
   sendMessage(id: string, text: string): Task {
     const t = getTask(id);
     if (!t) throw new Error('no such task');
+    if (t.role === 'lead' && t.requestId) resumeLead(t.requestId);
     const out = updateTask(t.id, { inbox: [...t.inbox, text.trim()] });
     if (t.status === 'blocked') { setStatus(t.id, 'pending', { error: null }); void this.tick(); }
     return out;
@@ -246,19 +272,30 @@ export class Orchestrator {
    * More work for the agent that did `id`: a new task that continues its CLI conversation in the same worktree path
    * (a lane), so the agent does not re-read the project. Code-writing kinds continue as single-agent work.
    */
-  continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[]): Task {
+  continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[], follows?: string[]): Task {
     const prev = getTask(id);
     if (!prev) throw new Error('no such task');
     validateTaskAttachments(sessionId, attachments);
+    const session = sessionId ? mustSession(sessionId) : null;
+    if (session && session.projectId !== prev.projectId) throw new Error('chat session belongs to another project');
+    for (const f of follows ?? []) {
+      const prior = getTask(f);
+      if (!prior || prior.projectId !== prev.projectId) throw new Error(`unknown task ${f}`);
+    }
+    if (prev.requestId && getRequest(prev.requestId)?.status === 'closed') reopenRequest(prev.requestId);
     if (ACTIVE.includes(prev.status) && prev.status !== 'blocked') {
       // Still running or queued: the instructions go to its inbox instead.
       const copied = copyTaskAttachments(sessionId, attachments, prev.id);
       return this.sendMessage(prev.id, [instructions, attachmentNote(copied)].filter(Boolean).join('\n'));
     }
+    // More work on finished work is a follow-up: it keeps the original Request; standalone work (one simple pass so far)
+    // and its continuation move into a new Request together, named after the original task (request-grouping.ts).
+    const followed = [prev, ...(follows ?? []).map(f => getTask(f)!)];
+    const requestId = requestForFollowUp(prev.projectId, followed, null, prev.title)?.request.id ?? null;
     const t = createTask(prev.projectId, {
       title: title || `${fromUser ? USER_FOLLOW_UP : 'Continue '}${shortId(prev)}: ${instructions.split('\n')[0].slice(0, 60)}`, description: instructions,
       role: 'solo', kind: 'solo', priority: 80, adhoc: true, originSessionId: sessionId ?? prev.originSessionId, laneFrom: prev,
-      paths: prev.paths, pinnedAccountId: prev.pinnedAccountId,
+      paths: prev.paths, pinnedAccountId: prev.pinnedAccountId, requestId, follows: follows ?? [prev.id],
     });
     copyTaskAttachments(sessionId, attachments, t.id);
     // The model and effort chosen for that agent carry over to its continuation.
@@ -307,6 +344,7 @@ export class Orchestrator {
    * notice and integrator task (folderConflict); a write that raced with the user's typing is retried by itself.
    */
   private reportSync(p: Project, r: MergeOutcome, t?: Task) {
+    if (r.ok && r.droppedPaths?.length) postMessage(p.id, 'system', `Dropped local Plexus paths from merge: ${r.droppedPaths.join(', ')}`, { taskId: t?.id });
     if (r.ok && r.sync && !r.sync.ok && r.sync.busy) bus.emitEvent('checkout.busy', p.id, { task: t?.id ?? null, files: r.sync.conflicts.slice(0, 20) });
   }
 
@@ -363,6 +401,7 @@ export class Orchestrator {
           }
           continue;
         }
+        if (!this.processing.get(p.id)) await refreshLeads(p);
         if (p.status === 'running') {
           await this.advance(p.id);
           this.schedule(mustProject(p.id));
@@ -406,9 +445,10 @@ export class Orchestrator {
   /** `adhocOnly`: the project pipeline is not running; only chat requests (adhoc tasks and their review / fix / conflict tasks) may start. */
   private schedule(p: Project, adhocOnly = false) {
     const all = listTasks(p.id);
+    if (!this.processing.get(p.id)) refreshRequests(p.id, all);
     const active = all.filter(t => t.status === 'running');
     let slots = p.settings.maxParallel - active.length;
-    const runnable = runnableTasks(p.id).filter(t => !adhocOnly || t.adhoc);
+    const runnable = runnableTasks(p.id).filter(t => (!adhocOnly || t.adhoc) && !leadHolds(t, all));
     if (slots <= 0 || !runnable.length) { if (!runnable.length || active.length) this.setWaiting(p.id, null); return; }
     let accounts = listAccounts();
     const byRole = new Map<string, number>();
@@ -425,7 +465,7 @@ export class Orchestrator {
         const clash = active.find(o => o.paths.length && writesCode(o) && !(o.worktree && o.worktree === t.worktree) && pathsOverlap(o.paths, t.paths));
         if (clash) continue;
       }
-      const a = pickAccount(p, t, accounts);
+      const a = pickAccount(p, t, accounts, all);
       if (a && t.pinnedAccountId && a.id !== t.pinnedAccountId && !this.pinNotified.has(t.id)) {
         this.pinNotified.add(t.id);
         postMessage(p.id, 'system', `${shortId(t)} is pinned to ${t.pinnedAccountId}, which cannot run now; ${a.label || a.id} continues it.`, { taskId: t.id, level: 'handoff' });
@@ -514,7 +554,7 @@ export class Orchestrator {
         updateTask(t.id, { status: 'failed', attempts, accountId: null, error: out.reason });
         appendMemory(p, 'known-issues.md', `- ${shortId(t)} "${t.title}" failed after ${attempts} attempts: ${out.reason}`);
         postMessage(p.id, 'system', `${shortId(t)} "${t.title}" failed after ${attempts} attempts: ${out.reason}`, { taskId: t.id, level: 'error' });
-        if (['ingest', 'architect', 'plan'].includes(t.kind)) {
+        if (!t.adhoc && ['ingest', 'architect', 'plan'].includes(t.kind)) {
           this.pause(p.id);
           postMessage(p.id, 'system', `The ${t.kind} step is required to continue. Check the logs, then retry the task or give instructions in the chat.`, { level: 'attention' });
         }
@@ -555,9 +595,15 @@ export class Orchestrator {
         break;
       case 'solo': await this.onSolo(p, getTask(t.id)!, r); break;
       case 'plan': {
+        if (t.role === 'lead' && t.requestId) { finishLead(p, t, r); await this.finishNonCode(p, t); break; }
         await this.finishNonCode(p, t);
         this.createPlannedTasks(p, t, r.tasks?.length ? r.tasks : [{ title: 'Implement the project', description: 'Implement the whole project as described in ARCHITECTURE.md and the brief.', role: 'implementer', depends_on: [], acceptance: [], paths: [], ac_ids: [] }]);
         updateProject(p.id, { phase: 'build' });
+        break;
+      }
+      case 'checkpoint': {
+        finishLead(p, t, r);
+        await this.finishNonCode(p, t);
         break;
       }
       case 'review': await this.onReview(p, t, r); break;
@@ -585,7 +631,7 @@ export class Orchestrator {
   private reportRequestDone(p: Project, t: Task) {
     let root = t;
     for (let guard = 0; root.parentId && guard < 20; guard++) root = getTask(root.parentId) ?? root;
-    if (!root.adhoc || root.kind === 'solo' || root.status !== 'done' || this.reportedRequests.has(root.id)) return;
+    if (!root.adhoc || root.kind === 'solo' || root.role === 'lead' || root.status !== 'done' || this.reportedRequests.has(root.id)) return;
     this.reportedRequests.add(root.id);
     const r = root.result;
     postMessage(p.id, 'agent', `${shortId(root)} "${root.title}" finished${r ? ` (${r.status}): ${r.summary || '(no summary given)'}` : '.'}`,
@@ -834,9 +880,11 @@ export class Orchestrator {
 
   private async doMerge(p: Project, t: Task) {
     if (!t.branch) { setStatus(t.id, 'done'); this.markChainDone(t); return; }
+    const links = await this.inferredFollows(p, t);
     const r = await mergeIntoBase(p, t.branch, `merge ${shortId(t)}: ${t.title}`);
     this.reportSync(p, r, t);
     if (r.ok) {
+      if (links) updateTask(t.id, { follows: links }, true);
       setStatus(t.id, 'done');
       this.markChainDone(t);
       if (t.worktree) await removeWorktree(p.path, t.worktree).catch(() => {});
@@ -865,6 +913,16 @@ export class Orchestrator {
     });
   }
 
+  /** Earlier tasks of the same Request that changed the files this branch changes (git only; never blocks a merge). */
+  private async inferredFollows(p: Project, t: Task): Promise<string[] | null> {
+    if (!t.requestId || !t.branch) return null;
+    try {
+      const base = baseRef(p);
+      const [changed, history] = await Promise.all([branchFiles(p.path, base, t.branch), mergeHistory(p.path, base)]);
+      return inferFollows(t, changed, history, listTasks(p.id));
+    } catch { return null; }
+  }
+
   /** When a fix/review chain completes, mark the original code task and intermediate tasks done. */
   private markChainDone(t: Task) {
     let cur: Task | null = t.parentId ? getTask(t.parentId) : null;
@@ -876,24 +934,7 @@ export class Orchestrator {
   }
 
   private createPlannedTasks(p: Project, plan: Task, items: NonNullable<AgentResult['tasks']>) {
-    const budget = p.settings.maxTasks - listTasks(p.id).length;
-    const keyToId = new Map<string, string>();
-    const created: Task[] = [];
-    for (const it of items.slice(0, Math.max(0, budget))) {
-      const role = it.role || 'implementer';
-      const t = createTask(p.id, {
-        title: it.title, description: it.description, role, kind: role === 'implementer' ? 'build' : 'custom',
-        acceptance: it.acceptance, acIds: it.ac_ids, priority: it.priority ?? 50, deps: [], paths: it.paths, originSessionId: plan.originSessionId,
-      });
-      if (it.key) keyToId.set(it.key, t.id);
-      keyToId.set(it.title, t.id);
-      created.push(t);
-    }
-    items.slice(0, created.length).forEach((it, i) => {
-      const deps = it.depends_on.map(k => keyToId.get(k)).filter((x): x is string => !!x && x !== created[i].id);
-      if (deps.length) updateTask(created[i].id, { deps }, true);
-    });
-    if (items.length > created.length) postMessage(p.id, 'system', `Task budget reached: ${items.length - created.length} planned task(s) were not created (maxTasks=${p.settings.maxTasks}).`);
+    const created = createPlannedTasks(p, plan, items);
     postMessage(p.id, 'system', `Plan ready: ${created.length} task(s).`, { taskId: plan.id });
   }
 
@@ -920,7 +961,13 @@ export class Orchestrator {
   /** decisions.md is past the project's threshold: queue one librarian task to compact it (decisions are in every planner/architect prompt). */
   maybeCompactDecisions(p: Project) {
     const limit = p.settings.decisionsCompactAt;
-    if (!limit || readMemory(p, 'decisions.md').length <= limit) return;
+    const length = readMemory(p, 'decisions.md').length;
+    if (!limit || length <= limit) return;
+    // Completion messages retain the actual output size, including decisions added during compaction, across restarts.
+    const last = getDb().prepare(`SELECT text FROM messages WHERE project_id = ? AND author = 'system'
+      AND text LIKE 'Decision log compacted:%' ORDER BY id DESC LIMIT 1`).get(p.id) as { text: string } | undefined;
+    const postCompactLength = Number(last?.text.match(/→ (\d+) chars\)/)?.[1] ?? 0);
+    if (postCompactLength && length <= Math.max(limit, postCompactLength + limit / 2)) return;
     if (listTasks(p.id).some(x => x.kind === 'compact' && ACTIVE.includes(x.status))) return;
     createTask(p.id, {
       title: 'Compact the decision log', role: 'librarian', kind: 'compact', priority: 97,
@@ -940,6 +987,12 @@ export class Orchestrator {
   }
 
   private async onEvaluate(p: Project, t: Task, r: AgentResult) {
+    if (t.requestId) {
+      finishRequestEvaluation(t, r, this.gapList);
+      const wt = getTask(t.id)?.worktree;
+      if (wt) await removeWorktree(p.path, wt).catch(() => {});
+      return;
+    }
     await this.finishNonCode(p, t);
     const ev = r.evaluation;
     this.applyEvaluation(p, ev);
@@ -998,7 +1051,7 @@ export class Orchestrator {
         appendMemory(p, 'known-issues.md', `- ${shortId(t)} "${t.title}" was cancelled because a dependency failed`);
       }
     }
-    const active = listTasks(projectId).some(t => ACTIVE.includes(t.status));
+    const active = listTasks(projectId).some(t => !t.adhoc && ACTIVE.includes(t.status));
     if (active) return;
     // A pipeline task waits for the user: no phase moves on without it.
     if (listTasks(projectId).some(t => t.status === 'blocked' && !t.adhoc)) return;
@@ -1023,7 +1076,7 @@ export class Orchestrator {
       const last = pipeline.filter(t => t.kind === 'solo').at(-1);
       if (last?.status === 'failed') this.finish(p, 'The single-agent build failed (see known issues).', false, 'single agent failed');
       else evaluate();
-    } else if (p.phase === 'evaluate' && listTasks(projectId).filter(t => t.kind === 'evaluate').at(-1)?.status !== 'done') {
+    } else if (p.phase === 'evaluate' && pipeline.filter(t => t.kind === 'evaluate').at(-1)?.status !== 'done') {
       this.finish(p, 'The evaluation step could not be completed (see known issues).', false, 'evaluator failed');
     }
   }

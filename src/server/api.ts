@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import type { Provider } from '../shared/types.ts';
 import { addAccount, getAccount, listAccounts, openLogin, probeAccount, removeAccount, updateAccount } from './accounts.ts';
 import { syncBranch, unwatchBranch } from './branch.ts';
-import { createSession, defaultSession, deleteSession, listSessions, markRead, mustSession, updateSession } from './chat.ts';
+import { createSession, defaultSession, deleteSession, listSessions, markRead, mustSession, sessionIsEmpty, updateSession } from './chat.ts';
 import { applyActions, beginMainEdit, closeSessionWorkspace, commitMainEdit, coordinatorTarget, coordinatorWorkspace, handleChat, mergeCoordinatorWorkspace, resolveProposal, setSessionChoice, statusDigest } from './coordinator.ts';
 import { bus, recentEvents } from './events.ts';
 import { orchestrator } from './orchestrator.ts';
@@ -21,6 +21,8 @@ import {
 import { deleteRole, listRoles, resetRole, saveRole } from './roles.ts';
 import { createSkill, deleteSkill, installSkill, listSkills, removeTemp, setSkillEnabled, skillFiles } from './skills.ts';
 import { countByStatus, findTask, getTask, listRuns, listTasks, shortId, updateTask } from './tasks.ts';
+import { closeRequest, createRequest, getRequest, listRequests, listReviews, reopenRequest, setCharter, updateRequest } from './requests.ts';
+import { adoptIntoRequest } from './request-grouping.ts';
 import type { Run } from '../shared/types.ts';
 import { projectUsage } from './usage.ts';
 import { readLogTurns, turnMessages } from './runlog.ts';
@@ -106,6 +108,17 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
 
   const id = (req: FastifyRequest) => (req.params as any).id as string;
   const body = (req: FastifyRequest) => (req.body ?? {}) as any;
+  const requestIdFor = (projectId: string, value: unknown): string | null => {
+    if (value === null) return null;
+    if (typeof value !== 'string') throw new Error('requestId must be a request id or null');
+    const r = getRequest(value);
+    if (!r) throw new Error(`no such request ${value}`);
+    if (r.projectId !== projectId) throw new Error('request belongs to another project');
+    return r.id;
+  };
+
+  /** Task references ("T5" or ids) given as one string or a list. */
+  const taskRefs = (v: unknown): string[] => (Array.isArray(v) ? v : typeof v === 'string' && v ? [v] : []).map(String);
 
   app.get('/api/health', async () => ({ ok: true, app: 'plexus' }));
   // Graceful stop (running agents are interrupted and resume on next start).
@@ -212,8 +225,11 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   // ---- coordinator tools (the plexus MCP server calls these)
   app.get('/api/projects/:id/status-digest', async req => {
     const p = mustProject(id(req));
-    const s = statusDigest(p.id);
-    return { text: `Project ${p.name} · status: ${p.status} · phase: ${p.phase} · main branch: ${p.mainBranch}\nTask counts: ${s.counts}\n\n## Tasks\n${s.tasks}\n\n## Accounts\n${s.accounts}\n\n## Recent events\n${s.events}` };
+    const sid = (req.query as any)?.session;
+    const session = sid ? mustSession(String(sid)) : null;
+    if (session && session.projectId !== p.id) throw new Error('chat session belongs to another project');
+    const s = statusDigest(p.id, null, session?.id);
+    return { text: `Project ${p.name} · status: ${p.status} · phase: ${p.phase} · main branch: ${p.mainBranch}\nTask counts: ${s.counts}${s.requests ? `\n\n## Requests\n${s.requests}` : ''}\n\n## Tasks\n${s.tasks}\n\n## Accounts\n${s.accounts}\n\n## Recent events\n${s.events}` };
   });
   const taskRef = (req: FastifyRequest) => {
     const t = findTask(id(req), String((req.params as any).ref));
@@ -238,9 +254,9 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
     return { header: `${shortId(t)} run ${run.id} on ${run.accountId} (${run.outcome ?? 'running'}), log: ${run.logPath}${lines.length > tail ? ` — last ${tail} of ${lines.length} lines` : ''}`, lines: lines.slice(-tail) };
   });
   app.post('/api/projects/:id/main/begin', async req => ({ text: await beginMainEdit(id(req), body(req).sessionId ?? null) }));
-  app.post('/api/projects/:id/main/commit', async req => ({ text: await commitMainEdit(id(req), String(body(req).message ?? ''), body(req).sessionId ?? null) }));
+  app.post('/api/projects/:id/main/commit', async req => ({ text: await commitMainEdit(id(req), String(body(req).message ?? ''), body(req).sessionId ?? null, taskRefs(body(req).follows)) }));
   app.post('/api/projects/:id/coordinator-workspace', async req => ({ text: await coordinatorWorkspace(id(req), body(req).sessionId ?? null) }));
-  app.post('/api/projects/:id/coordinator-workspace/merge', async req => ({ text: await mergeCoordinatorWorkspace(id(req), String(body(req).message ?? ''), body(req).sessionId ?? null) }));
+  app.post('/api/projects/:id/coordinator-workspace/merge', async req => ({ text: await mergeCoordinatorWorkspace(id(req), String(body(req).message ?? ''), body(req).sessionId ?? null, taskRefs(body(req).follows)) }));
   app.get('/api/projects/:id/memory', async req => {
     const p = mustProject(id(req));
     return Object.fromEntries(MEMORY_FILES.map(f => [f, readMemory(p, f)]));
@@ -257,6 +273,37 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   });
   app.get('/api/projects/:id/events', async req => recentEvents(id(req), Number((req.query as any).limit ?? 300)));
 
+  // ---- requests
+  app.get('/api/projects/:id/requests', async req => { mustProject(id(req)); return listRequests(id(req)); });
+  app.get('/api/requests/:id/reviews', async req => {
+    if (!getRequest(id(req))) throw new Error('no such request');
+    return listReviews(id(req));
+  });
+  app.post('/api/requests/:id/verify', async req => {
+    orchestrator.verifyRequest(id(req));
+    return getRequest(id(req));
+  });
+  app.patch('/api/requests/:id', async req => {
+    const b = body(req);
+    if (!getRequest(id(req))) throw new Error('no such request');
+    if ('stage' in b || 'verdict' in b || 'feedback' in b) {
+      const keys = Object.keys(b);
+      if (b.stage === 'accepted' && keys.length === 1) orchestrator.acceptRequest(id(req));
+      else if (b.verdict === 'rejected' && typeof b.feedback === 'string' && b.feedback.trim() && keys.length === 2) orchestrator.rejectRequest(id(req), b.feedback);
+      else throw new Error('send {stage: "accepted"} or {verdict: "rejected", feedback: "your comments"}');
+      return getRequest(id(req));
+    }
+    if ('title' in b && typeof b.title !== 'string') throw new Error('title must be a string');
+    if ('status' in b && !['open', 'closed'].includes(b.status)) throw new Error('status must be open or closed');
+    for (const k of ['objective', 'brief'] as const) if (k in b && typeof b[k] !== 'string') throw new Error(`${k} must be a string`);
+    if ('doneWhen' in b && !(Array.isArray(b.doneWhen) && b.doneWhen.every((x: unknown) => typeof x === 'string'))) throw new Error('doneWhen must be a list of strings');
+    if ('title' in b) updateRequest(id(req), { title: b.title });
+    // A charter edited here comes from the user: the coordinator then leaves it alone.
+    if ('objective' in b || 'brief' in b || 'doneWhen' in b) setCharter(id(req), { objective: b.objective, brief: b.brief, doneWhen: b.doneWhen }, 'user');
+    if ('status' in b) return b.status === 'closed' ? closeRequest(id(req)) : reopenRequest(id(req));
+    return getRequest(id(req));
+  });
+
   // ---- chat
   // Messages of the whole project, or of one chat session (?session=<id>).
   app.get('/api/projects/:id/messages', async req => listMessages(id(req), 300, (req.query as any)?.session || null));
@@ -264,14 +311,20 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   app.post('/api/projects/:id/chat-sessions', async req => { mustProject(id(req)); return createSession(id(req), String(body(req).title ?? '')); });
   app.patch('/api/chat-sessions/:id', async req => {
     const b = body(req);
-    return updateSession(id(req), { ...(b.title !== undefined && { title: String(b.title) }), ...(b.archived !== undefined && { archived: !!b.archived }) });
+    const s = mustSession(id(req));
+    return updateSession(s.id, { ...(b.title !== undefined && { title: String(b.title) }), ...(b.archived !== undefined && { archived: !!b.archived }),
+      ...('requestId' in b && { requestId: requestIdFor(s.projectId, b.requestId) }) });
   });
+  // ?ifEmpty=1: discard a new chat that was left without a message; anything else stays, without an error.
   app.delete('/api/chat-sessions/:id', async req => {
     const s = mustSession(id(req));
-    if (listSessions(s.projectId).filter(x => x.id !== s.id).length === 0) throw new Error('the last chat cannot be deleted; start a new one first');
+    const last = listSessions(s.projectId).filter(x => x.id !== s.id).length === 0;
+    if (['1', 'true'].includes(String((req.query as any)?.ifEmpty ?? ''))) {
+      if (last || !sessionIsEmpty(s.id)) return { ok: true, deleted: false };
+    } else if (last) throw new Error('the last chat cannot be deleted; start a new one first');
     await closeSessionWorkspace(s.projectId, s.id);
     deleteSession(s.id);
-    return { ok: true };
+    return { ok: true, deleted: true };
   });
   app.post('/api/chat-sessions/:id/read', async req => markRead(id(req)));
   // The coordinator picker of one chat: { accountId?: id | null (Automatic), model?: id | null, effort?: level | null }.
@@ -388,7 +441,18 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
       pin = b.pinnedAccountId ? String(b.pinnedAccountId) : null;
       if (pin && !listAccounts().some(a => a.id === pin)) throw new Error(`unknown account ${pin}`);
     }
-    return updateTask(t.id, { ...(b.priority !== undefined && { priority: Number(b.priority) }), ...(b.description !== undefined && { description: String(b.description) }), ...(b.title !== undefined && { title: String(b.title) }), ...(b.models && typeof b.models === 'object' && { models: cleanModels(b.models) }), ...(b.efforts && typeof b.efforts === 'object' && { efforts: cleanEfforts(b.efforts) }), ...(pin !== undefined && { pinnedAccountId: pin }) });
+    return updateTask(t.id, { ...(b.priority !== undefined && { priority: Number(b.priority) }), ...(b.description !== undefined && { description: String(b.description) }), ...(b.title !== undefined && { title: String(b.title) }), ...(b.models && typeof b.models === 'object' && { models: cleanModels(b.models) }), ...(b.efforts && typeof b.efforts === 'object' && { efforts: cleanEfforts(b.efforts) }), ...(pin !== undefined && { pinnedAccountId: pin }),
+      ...('requestId' in b && { requestId: requestIdFor(t.projectId, b.requestId) }) });
+  });
+  // Turn standalone work into a Request of its own (with its review / fix sub-tasks); the user names it in the charter.
+  app.post('/api/tasks/:id/request', async req => {
+    const t = getTask(id(req));
+    if (!t) throw new Error('no such task');
+    if (t.requestId) throw new Error('the task already belongs to a Request');
+    if (!t.adhoc) throw new Error('only chat work can get a Request');
+    const r = createRequest(t.projectId, { title: String(body(req).title ?? '').trim() || t.title });
+    adoptIntoRequest(t.projectId, [t], r.id);
+    return r;
   });
   app.post('/api/tasks/:id/cancel', async req => { orchestrator.cancelTask(id(req)); return getTask(id(req)); });
   app.post('/api/tasks/:id/retry', async req => { orchestrator.retryTask(id(req)); return getTask(id(req)); });

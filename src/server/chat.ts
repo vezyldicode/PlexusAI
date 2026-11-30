@@ -8,7 +8,7 @@ import { getTask } from './tasks.ts';
 import { deleteSessionAttachments } from './attachments.ts';
 
 const rowToSession = (r: any): ChatSession => ({
-  id: r.id, projectId: r.project_id, title: r.title, archived: !!r.archived, unread: r.unread ?? 0,
+  id: r.id, projectId: r.project_id, requestId: r.request_id ?? null, title: r.title, archived: !!r.archived, unread: r.unread ?? 0,
   cliSessionId: r.cli_session_id ?? null, cliAccountId: r.cli_account_id ?? null, cliSyncedMessageId: r.cli_synced_message_id ?? 0,
   coordAccountId: r.coord_account_id ?? null, coordModel: r.coord_model ?? null, coordEffort: r.coord_effort ?? null, coordAuto: r.coord_auto == null ? true : !!r.coord_auto,
   createdAt: r.created_at, updatedAt: r.updated_at,
@@ -49,10 +49,11 @@ export function defaultSession(projectId: string): ChatSession {
   return listSessions(projectId)[0];
 }
 
-export function updateSession(id: string, patch: { title?: string; archived?: boolean }): ChatSession {
+export function updateSession(id: string, patch: { title?: string; archived?: boolean; requestId?: string | null }): ChatSession {
   const s = mustSession(id);
-  getDb().prepare('UPDATE chat_sessions SET title = ?, archived = ? WHERE id = ?')
-    .run(patch.title !== undefined ? patch.title.trim().slice(0, 80) : s.title, (patch.archived ?? s.archived) ? 1 : 0, id);
+  getDb().prepare('UPDATE chat_sessions SET title = ?, archived = ?, request_id = ? WHERE id = ?')
+    .run(patch.title !== undefined ? patch.title.trim().slice(0, 80) : s.title, (patch.archived ?? s.archived) ? 1 : 0,
+      patch.requestId !== undefined ? patch.requestId : s.requestId, id);
   const out = getSession(id)!;
   bus.emitEvent('chat.session', s.projectId, out, false);
   return out;
@@ -68,6 +69,11 @@ export function deleteSession(id: string): void {
   db.prepare('UPDATE tasks SET origin_session_id = NULL WHERE origin_session_id = ?').run(id);
   db.prepare('UPDATE projects SET control_session_id = NULL WHERE control_session_id = ?').run(id);
   bus.emitEvent('chat.session', s.projectId, { ...s, deleted: true }, false);
+}
+
+/** A chat nobody wrote in: no messages from anyone. */
+export function sessionIsEmpty(id: string): boolean {
+  return !getDb().prepare('SELECT 1 FROM messages WHERE session_id = ? LIMIT 1').get(id);
 }
 
 export function deleteProjectSessions(projectId: string): void {

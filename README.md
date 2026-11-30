@@ -86,6 +86,25 @@ Bản cài không cần Node.js (app có Node riêng). Vẫn cần git, Claude C
 
 Kết quả nằm trong chính thư mục project (nhánh `main`). Báo cáo cuối ở `.plexus/REPORT.md`.
 
+## Yêu cầu trong Chat
+
+**Request** (Yêu cầu) gom các task làm cho cùng một việc được giao trong Chat, kể cả khi việc đó đi qua nhiều phiên chat. Mỗi project đánh số riêng `R1`, `R2`, ...; Network hiển thị task của mỗi Request trong một lane. Đường nét liền có mũi tên nghĩa là **phụ thuộc** (phải xong trước). Đường nét đứt màu tím nghĩa là **xây trên** (`follows`): task chỉnh tiếp kết quả của task trước. Khi một task merge, Plexus tự nối nó với task đã xong gần nhất trong cùng Request từng sửa cùng file, bỏ qua file dùng chung như `styles.css`, `src/shared/types.ts`, test, tài liệu và lockfile. Việc nối chỉ dùng git, không gọi model. Lane đã hoàn tất hoặc Request đã đóng được thu gọn; bật **Show finished** để xem lại.
+
+- Khi Coordinator tạo việc từ một phiên chat chưa chọn Request, Plexus tự tạo Request mới. Việc tiếp theo trong phiên đó dùng Request đang chọn; việc khác hẳn có thể bắt đầu Request mới.
+- Gõ `#R3` trong tin nhắn để chỉ rõ Request, hoặc chọn Request ở ô **Yêu cầu** trong Chat. Có thể kéo task sang một lane Request khác trong Network để chuyển riêng task đó.
+- Mỗi Request có **charter**: mục tiêu cuối (objective), chỉ dẫn (brief) và tiêu chí hoàn thành (done when). Bạn viết hoặc sửa nó bằng nút hình bia trên tiêu đề lane trong Network; nếu bạn chưa viết, Coordinator tự viết từ yêu cầu của bạn. Coordinator không sửa charter do bạn viết trừ khi bạn yêu cầu. Mọi agent trong Request đọc charter và danh sách task khác của Request để làm phần việc của mình đúng hướng.
+- `continue_task` giữ Request của task gốc và nối hai task bằng `follows`. Coordinator có thể đóng Request khi việc kết thúc; làm tiếp một Request đã đóng sẽ mở lại nó.
+
+### Nghiệm thu qua Chat
+
+Khi các task của Request có charter đã kết thúc và có ít nhất một task hoàn thành, Chat sẽ báo bạn có thể kiểm tra Request. Gõ **“kiểm tra R3”** để bắt đầu. Evaluator kiểm tra từng tiêu chí trên bản đã merge. Nếu có tiêu chí trượt do lỗi có thể sửa, Plexus cho agent sửa một vòng rồi kiểm tra lại. Báo cáo trong Chat ghi bằng chứng, cách thử và các mục cần bạn kiểm tra.
+
+Gõ **“duyệt R3”** để chấp nhận và đóng Request, hoặc **“trả lại R3”** kèm nhận xét. Khi bạn trả lại, agent nhận nguyên văn nhận xét, sửa rồi gửi kết quả kiểm tra mới. Mở lại Request để làm tiếp vẫn giữ lịch sử nghiệm thu.
+
+Request cần từ hai task trở lên có **lead** lập kế hoạch từ charter, gắn từng task với tiêu chí `D1..Dn` và chỉ rõ file cần sửa. Sau mỗi lần merge khi còn việc, lead tiếp tục cuộc hội thoại cũ để kiểm tra hướng đi; lead chỉ sửa hoặc huỷ task chưa bắt đầu trong Request đó, thêm task, hoặc nhắn agent đang chạy. Nếu cần quyết định của bạn, Chat báo **escalated** và giữ các task còn lại chờ. Bạn trả lời qua Coordinator để tiếp tục. Lead không đổi charter hay duyệt Request; evaluator vẫn kiểm tra độc lập, pipeline dự án giữ nguyên.
+
+Chi tiết dữ liệu và action dành cho người phát triển: [docs/readme_for_dev.md](docs/readme_for_dev.md).
+
 ## CLI
 
 ```bash

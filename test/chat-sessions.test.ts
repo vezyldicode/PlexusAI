@@ -317,3 +317,27 @@ test('the coordinator picker of one chat changes only that chat; the target endp
     await d.shutdown();
   }
 });
+
+test('a new chat left without a message is discarded; a chat with messages or the last one stays', { timeout: 60_000 }, async () => {
+  const d = await startTestDaemon();
+  const { call } = d;
+  try {
+    const proj = join(root, 'discard');
+    mkdirSync(proj, { recursive: true });
+    writeFileSync(join(proj, 'README.md'), '# Demo\n');
+    const p = await call('POST', '/api/projects', { path: proj, goal: 'demo' });
+    const [first] = await call('GET', `/api/projects/${p.id}/chat-sessions`);
+    // The only chat is never discarded, even when empty.
+    assert.deepEqual(await call('DELETE', `/api/chat-sessions/${first.id}?ifEmpty=1`), { ok: true, deleted: false });
+    const empty = (await call('POST', `/api/projects/${p.id}/chat-sessions`, {})).id;
+    const used = (await call('POST', `/api/projects/${p.id}/chat-sessions`, {})).id;
+    postMessage(p.id, "system", "a notice", null, used);
+    assert.equal(chat.sessionIsEmpty(used), false);
+    assert.deepEqual(await call('DELETE', `/api/chat-sessions/${used}?ifEmpty=1`), { ok: true, deleted: false });
+    assert.deepEqual(await call('DELETE', `/api/chat-sessions/${empty}?ifEmpty=1`), { ok: true, deleted: true });
+    const ids = (await call('GET', `/api/projects/${p.id}/chat-sessions`)).map((s: any) => s.id).sort();
+    assert.deepEqual(ids, [first.id, used].sort());
+  } finally {
+    await d.shutdown();
+  }
+});
