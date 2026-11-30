@@ -21,7 +21,7 @@ import {
 import { deleteRole, listRoles, resetRole, saveRole } from './roles.ts';
 import { createSkill, deleteSkill, installSkill, listSkills, removeTemp, setSkillEnabled, skillFiles } from './skills.ts';
 import { countByStatus, findTask, getTask, listRuns, listTasks, shortId, updateTask } from './tasks.ts';
-import { closeRequest, createRequest, getRequest, listRequests, listReviews, reopenRequest, setCharter, updateRequest } from './requests.ts';
+import { closeRequest, createRequest, getRequest, listRequests, listReviews, markDone, reopenRequest, setCharter, updateRequest } from './requests.ts';
 import { adoptIntoRequest } from './request-grouping.ts';
 import type { Run } from '../shared/types.ts';
 import { projectUsage } from './usage.ts';
@@ -283,6 +283,8 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
     orchestrator.verifyRequest(id(req));
     return getRequest(id(req));
   });
+  // The user marks a Request done: accepted without running verification.
+  app.post('/api/requests/:id/done', async req => markDone(id(req)));
   app.patch('/api/requests/:id', async req => {
     const b = body(req);
     if (!getRequest(id(req))) throw new Error('no such request');

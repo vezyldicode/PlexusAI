@@ -323,11 +323,14 @@ body.resizing .net { pointer-events: none; }
 .lane-session-menu button:hover { background: var(--raised); }
 .lane-session-menu > span { padding: 6px 8px; color: var(--muted); }
 .lane-actions .icon-btn.faint { opacity: 0.55; }
-.lane-charter { position: absolute; top: 28px; right: 0; display: flex; flex-direction: column; gap: 8px; width: 320px; max-height: 65vh; overflow-y: auto; white-space: normal; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); cursor: default; }
+.lane-charter { position: absolute; z-index: 6; display: flex; white-space: normal; user-select: text; border: 1px solid var(--line); border-radius: 6px; background: var(--card); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); cursor: default; }
 .lane-charter-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
 .lane-charter label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 .lane-charter textarea { font-size: 12px; color: var(--text); }
 .lane-charter-foot { display: flex; justify-content: flex-end; }
+.lane-charter-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; padding: 12px 12px 32px; }
+.lane-charter-size { position: absolute; right: 4px; bottom: 4px; width: 24px; height: 24px; background: var(--card); }
+.lane-actions .icon-btn.busy { color: var(--text); opacity: 0.6; }
 .request-acceptance { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; font-size: 12px; line-height: 18px; }
 .acceptance-actions { display: flex; gap: 8px; }
 .request-acceptance form { display: flex; flex-direction: column; gap: 8px; }
@@ -377,13 +380,12 @@ body.resizing .net { pointer-events: none; }
   background: var(--raised); border: 1px solid var(--line-strong); box-shadow: 0 8px 24px var(--shadow);
   font-size: 13px; animation: rise var(--menu) var(--ease); cursor: default;
 }
-.hovercard { pointer-events: none; }
+.hovercard { pointer-events: none; max-height: calc(100% - 16px); overflow: hidden; }
 .hc-title { font-weight: 500; margin-bottom: 8px; }
 .hc-grid { display: grid; grid-template-columns: 72px 1fr; gap: 4px 12px; margin: 0; font-size: 12px; line-height: 16px; }
 .hc-grid dt { color: var(--muted); }
 .hc-grid dd { margin: 0; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hc-line { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 12px; line-height: 16px; color: var(--text-2); white-space: pre-wrap; word-break: break-word; }
-.hc-foot { margin-top: 8px; font-size: 12px; color: var(--muted); }
 .pop-title { font-weight: 500; margin-bottom: 8px; }
 .pop-row { display: grid; grid-template-columns: 96px 1fr; gap: 8px; }
 .pop-note { margin-top: 8px; font-size: 12px; color: var(--muted); }

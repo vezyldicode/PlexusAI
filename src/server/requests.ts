@@ -107,6 +107,34 @@ export function decideReview(id: string, verdict: ReviewVerdict, feedback?: stri
   return notifyRequest(id);
 }
 
+/**
+ * The user marks an open Request done without (or before) verification. A pending review takes the verdict; otherwise
+ * a review round without criteria records the decision, so the history says it was accepted unverified.
+ */
+export function markDone(id: string): Request {
+  const r = getRequest(id);
+  if (!r) throw new Error(`no such request ${id}`);
+  if (r.status !== 'open' || r.stage === 'accepted') throw new Error('Request is not open');
+  const db = getDb(), t = now();
+  const note = 'Marked done by the user without verification.';
+  db.exec('SAVEPOINT mark_done');
+  try {
+    const pending = db.prepare(`UPDATE request_reviews SET verdict = 'accepted', feedback = ?, decided_at = ?
+      WHERE verdict IS NULL AND id = (SELECT id FROM request_reviews WHERE request_id = ? ORDER BY round DESC LIMIT 1)`).run(note, t, id);
+    if (!pending.changes) {
+      const round = latestReviewRound(id) + 1;
+      db.prepare(`INSERT INTO request_reviews (request_id, round, task_id, criteria, report, verdict, created_at, decided_at)
+        VALUES (?, ?, ?, '[]', ?, 'accepted', ?, ?)`).run(id, round, `${id}:done:${round}`, note, t, t);
+    }
+    db.prepare(`UPDATE requests SET stage = 'accepted', status = 'closed', closed_at = ?, updated_at = ? WHERE id = ?`).run(t, t, id);
+    db.exec('RELEASE mark_done');
+  } catch (err) {
+    db.exec('ROLLBACK TO mark_done; RELEASE mark_done');
+    throw err;
+  }
+  return notifyRequest(id);
+}
+
 /** Whether a Request has any charter text. */
 export const hasCharter = (r: Pick<Request, 'objective' | 'brief' | 'doneWhen'>) => !!(r.objective.trim() || r.brief.trim() || r.doneWhen.length);
 

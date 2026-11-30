@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Eye, EyeOff, Maximize2, MessageSquare, MessageSquarePlus, Minus, Plus, Target } from 'lucide-react';
-import { api, timeAgo } from '../api.ts';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChevronRight, CircleCheck, Eye, EyeOff, Maximize2, MessageSquare, MessageSquarePlus, Minus, Plus, ShieldCheck, Target } from 'lucide-react';
+import { api, markRequestDone, timeAgo, verifyRequest } from '../api.ts';
 import type { LogLine, ProjectDetail } from '../store.ts';
 import type { Account, ChatSession, Provider, Request, Role, Task } from '../types.ts';
 import { Dot, Ic, label, Tokens } from '../ui.tsx';
@@ -9,6 +9,8 @@ import { EffortSelect, ModelDatalist, shownModel, useModels } from '../models.ts
 import { modelLabel } from '../settings.tsx';
 import { requestDrop } from './drop.ts';
 import { CharterPanel } from './CharterPanel.tsx';
+import { acceptanceActions } from './acceptance.ts';
+import { placeCard } from './hover.ts';
 
 interface Props {
   detail: ProjectDetail;
@@ -52,6 +54,11 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
       openSession(session.id);
     } catch (e: any) { onError(e.message); }
     finally { setCreatingChat(null); }
+  };
+  const [acting, setActing] = useState<string | null>(null);
+  const requestAction = (requestId: string, action: () => Promise<unknown>) => {
+    setActing(requestId);
+    action().then(reload).catch(e => onError(e.message)).finally(() => setActing(null));
   };
   const [overLane, setOverLane] = useState<string | null>(null);
   const dropTarget = (laneRequestId?: string | null) => {
@@ -140,6 +147,17 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
     api('PATCH', `/api/tasks/${t.id}`, { models, efforts }).then(() => { setEdit(null); reload(); }).catch(e => onError(e.message));
   };
   const screen = (x: number, y: number) => ({ left: view.x + x * view.k, top: view.y + y * view.k });
+  // The hover card is measured once rendered, then put on the side of the node with the most room.
+  const card = useRef<HTMLDivElement>(null);
+  const [hoverPos, setHoverPos] = useState<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = card.current, net = box.current;
+    if (!hover || !el || !net) { setHoverPos(null); return; }
+    const p = screen(hover.x, hover.y);
+    const { left, top } = placeCard({ x: p.left, y: p.top, w: NODE_W * view.k, h: NODE_H * view.k }, { w: el.offsetWidth, h: el.offsetHeight },
+      { w: net.clientWidth, h: net.clientHeight });
+    setHoverPos(pos => pos?.left === left && pos.top === top ? pos : { left, top });
+  }, [hover, view, edit, lastLine]);
 
   const animate = !reducedMotion();
   const running = detail.tasks.filter(t => t.status === 'running').length;
@@ -148,7 +166,7 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
   return (
     <div className="net" ref={box}
       onPointerDown={e => {
-        if ((e.target as HTMLElement).closest('.node, .lane-title, .net-tools, .popover')) return;
+        if ((e.target as HTMLElement).closest('.node, .lane-title, .lane-charter, .net-tools, .popover')) return;
         setSessionMenu(null);
         drag.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -177,34 +195,42 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
 
         {g.lanes.map(l => (
           <div key={l.id} className={`lane-title ${sessionMenu === l.id || sessionMenu === `charter:${l.id}` ? 'menu-open' : ''} ${overLane === l.id ? 'target' : ''}`} style={{ left: l.x, top: l.y, width: l.w }} {...laneDrag(l.id, l.requestId)}
-            onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setSessionMenu(null); }}
+            onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node) && !(e.relatedTarget as Element | null)?.closest('.lane-charter')) setSessionMenu(null); }}
             onKeyDown={e => { if (e.key === 'Escape') { setSessionMenu(null); e.currentTarget.querySelector<HTMLButtonElement>('.lane-chats-toggle')?.focus(); } }}>
             {l.requestId ? <button className="lane-name lane-toggle" title={l.title} aria-expanded={!l.collapsed} onClick={() => setCollapsedRequests(prev => {
               const next = new Map(prev);
               next.set(l.requestId!, !l.collapsed);
               return next;
             })}><Ic i={ChevronRight} size={14} />{l.stage && <span className={`dot stage-dot st-${l.stage.key}`} role="img" aria-label={l.stage.label} title={l.stage.label} />}<span>{l.title}</span></button> : <><span className="lane-name">{l.title}</span><span className="lane-meta num">{l.done}/{l.total}</span></>}
-            {l.requestId && <>
+            {l.requestId && (() => {
+              const r = requests.find(x => x.id === l.requestId);
+              const can = r && acceptanceActions(r);
+              return <>
               <span className="lane-actions">
-                <button className={`icon-btn ${requests.find(r => r.id === l.requestId)?.objective ? '' : 'faint'}`} title="Request charter: objective and instructions" aria-label={`Charter of ${l.title}`}
-                  aria-expanded={sessionMenu === `charter:${l.id}`} aria-controls={`charter-${l.id}`}
-                  onClick={() => setSessionMenu(id => id === `charter:${l.id}` ? null : `charter:${l.id}`)}><Ic i={Target} size={14} /></button>
+                {/* Charter, Verify and Done only on an expanded Request. */}
+                {!l.collapsed && r && <>
+                  <button className={`icon-btn ${r.objective ? '' : 'faint'}`} title="Request charter: objective and instructions" aria-label={`Charter of ${l.title}`}
+                    aria-expanded={sessionMenu === `charter:${l.id}`} aria-controls={`charter-${l.id}`}
+                    onClick={() => setSessionMenu(id => id === `charter:${l.id}` ? null : `charter:${l.id}`)}><Ic i={Target} size={14} /></button>
+                  {can?.verify && <button className={`icon-btn ${can.verifying ? 'busy' : ''}`} title={can.verifying ? 'Verifying…' : 'Verify this Request against its charter'}
+                    aria-label={can.verifying ? `Verifying ${l.title}` : `Verify ${l.title}`} disabled={can.verifying || acting === r.id}
+                    onClick={() => requestAction(r.id, () => verifyRequest(r.id))}><Ic i={ShieldCheck} size={14} /></button>}
+                  {can?.done && <button className="icon-btn" title="Mark done: accept this Request without verification" aria-label={`Mark ${l.title} done`} disabled={acting === r.id}
+                    onClick={() => requestAction(r.id, () => markRequestDone(r.id))}><Ic i={CircleCheck} size={14} /></button>}
+                </>}
                 <button className="icon-btn lane-chats-toggle" title="Chats for this Request" aria-label={`Chats for ${l.title}`} aria-expanded={sessionMenu === l.id} aria-controls={`chats-${l.id}`}
                   onClick={() => setSessionMenu(id => id === l.id ? null : l.id)}><Ic i={MessageSquare} size={14} /></button>
                 <button className="icon-btn" title="New chat for this Request" aria-label={`New chat for ${l.title}`} disabled={!!creatingChat}
                   onClick={() => void newChat(l.requestId!)}><Ic i={MessageSquarePlus} size={14} /></button>
               </span>
-              {sessionMenu === `charter:${l.id}` && (() => {
-                const r = requests.find(x => x.id === l.requestId);
-                return r && <CharterPanel key={r.charterAt ?? 'none'} request={r} id={`charter-${l.id}`} onError={onError} onSaved={() => { setSessionMenu(null); reload(); }} />;
-              })()}
               {sessionMenu === l.id && <div className="lane-session-menu" id={`chats-${l.id}`}>
                 {(() => {
                   const related = sessions.filter(s => s.requestId === l.requestId || detail.tasks.some(t => t.requestId === l.requestId && t.originSessionId === s.id));
                   return related.length ? related.map(s => <button key={s.id} title={s.title || 'New chat'} onClick={() => openSession(s.id)}>{s.title || 'New chat'}</button>) : <span>No chats yet</span>;
                 })()}
               </div>}
-            </>}
+            </>;
+            })()}
           </div>
         ))}
 
@@ -249,12 +275,21 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
 
       {!detail.tasks.length && <div className="net-hint">Agents appear here once Plexus starts</div>}
 
+      {/* The charter sits outside the zoomed world, so it keeps its size at any zoom; it hangs under its lane title. */}
+      {g.lanes.map(l => {
+        if (l.collapsed || sessionMenu !== `charter:${l.id}`) return null;
+        const r = requests.find(x => x.id === l.requestId);
+        if (!r) return null;
+        const at = screen(l.x + l.w, l.y + 24);
+        return <CharterPanel key={`${l.id}:${r.charterAt ?? 'none'}`} request={r} id={`charter-${l.id}`} anchor={{ right: at.left, top: at.top + 4 }} bounds={{ w: box.current?.clientWidth ?? 1200, h: box.current?.clientHeight ?? 800 }}
+          onClose={() => setSessionMenu(null)} onError={onError} onSaved={() => { setSessionMenu(null); reload(); }} />;
+      })}
+
       {hover && !edit && (() => {
         const t = hover.task;
         const line = lastLine[t.id];
-        const pos = screen(hover.x + NODE_W + 12, hover.y);
         return (
-          <div className="hovercard" style={pos}>
+          <div className="hovercard" ref={card} style={hoverPos ?? { left: 0, top: 0, visibility: 'hidden' }}>
             <div className="hc-title">T{t.seq} {t.title}</div>
             <dl className="hc-grid">
               <dt>Status</dt><dd>{label(t.status)}</dd>
@@ -264,14 +299,12 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
                 <dt>Model</dt><dd>{modelOf(t) || 'CLI default'}{effortOf(t) ? ` · ${effortOf(t)} effort` : ''}</dd>
               </>}
               {originOf(t) !== 'plan' && <><dt>From</dt><dd>{t.originSessionId ? 'Coordinator chat' : 'Coordinator'}</dd></>}
-              {t.branch && <><dt>Branch</dt><dd className="mono">{t.branch}</dd></>}
               {t.paths.length > 0 && <><dt>Files</dt><dd className="mono">{t.paths.join(', ')}</dd></>}
               <dt>Updated</dt><dd>{timeAgo(t.updatedAt)}</dd>
             </dl>
             {line && t.status === 'running' && <div className="hc-line mono">{line.text.slice(0, 220)}</div>}
             {t.error && t.status !== 'done' && <div className="hc-line err">{t.error.slice(0, 220)}</div>}
             {originOf(t) === 'coordinator' && t.result?.summary && <div className="hc-line">{t.result.summary}</div>}
-            <div className="hc-foot">{originOf(t) === 'coordinator' ? 'Click to see the message and files' : "Click to open this agent's input and output"}</div>
           </div>
         );
       })()}
