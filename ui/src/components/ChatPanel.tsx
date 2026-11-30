@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import { ArrowUp, Check, ChevronDown, ChevronRight, Download, FileText, Paperclip, PanelRightClose, PanelRightOpen, Pencil, Plus, RotateCcw, Square, Trash2, X, type LucideIcon } from 'lucide-react';
 import { api, clock, timeAgo, token } from '../api.ts';
 import type { LiveActivity, ProjectDetail, Plexus } from '../store.ts';
-import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project, Provider, Request, Role, RunTiming, Task, TaskModelInfo, TokenUsage } from '../types.ts';
+import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project, Provider, Role, RunTiming, Task, TaskModelInfo, TokenUsage } from '../types.ts';
 import { ContextMenu, Dot, Ic, label, Tokens, UsageBreakdown, fmtTokens } from '../ui.tsx';
 import { ComposerGrip, useDraft, useStored } from '../layout.tsx';
 import { COORDINATOR } from '../network/layout.ts';
@@ -20,7 +20,6 @@ interface Props {
   tabs: string[];
   active: string;
   onActivate: (id: string) => void;
-  onOpen: (id: string) => void;
   onClose: (id: string) => void;
   onPin: () => void;
   onUnpin: () => void;
@@ -30,18 +29,12 @@ interface Props {
   resizer: ReactNode;
 }
 
-export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, onOpen, onClose, onPin, onUnpin, onHide, onMouseEnter, onMouseLeave, resizer }: Props) {
+export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, onClose, onPin, onUnpin, onHide, onMouseEnter, onMouseLeave, resizer }: Props) {
   const byId = new Map(detail.tasks.map(t => [t.id, t]));
   const onCoordinator = active === COORDINATOR || !byId.has(active);
   const current = s.sessions.find(x => x.id === s.sessionId);
   // Looking at a session counts as reading it: system/agent notices that arrive meanwhile are acknowledged right away.
   const viewing = visible && onCoordinator;
-  // A task asked for in the coordinator chat links back to that conversation.
-  const origin = (t: Task | undefined) => {
-    const sid = t?.originSessionId;
-    const session = sid ? s.sessions.find(x => x.id === sid) : undefined;
-    return session ? { title: session.title, open: () => { s.setSessionId(session.id); onActivate(COORDINATOR); } } : null;
-  };
   useEffect(() => {
     if (viewing && current && current.unread > 0) api('POST', `/api/chat-sessions/${current.id}/read`).then(s.loadSessions).catch(() => {});
   }, [viewing, current?.id, current?.unread]);
@@ -59,8 +52,8 @@ export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, 
         ? <CoordinatorChat key={s.sessionId ?? ''} project={detail.project} accounts={s.accounts} sessionId={s.sessionId} messages={s.messages} thinking={s.sessionId ? s.thinking[s.sessionId] ?? null : null}
             live={s.sessionId ? s.live[s.sessionId] ?? null : null} onError={s.setError} reload={s.loadDetail} />
         : byId.get(active)!.kind === 'coordinator'
-          ? <CoordinatorRecord key={active} task={byId.get(active)!} origin={origin(byId.get(active))} requests={s.requests} byId={byId} onOpen={onOpen} reload={s.loadDetail} onError={s.setError} />
-          : <AgentChat key={active} task={byId.get(active)!} origin={origin(byId.get(active))} requests={s.requests} byId={byId} onOpen={onOpen} info={detail.models?.[active]} accounts={s.accounts} logTick={s.logTick} onError={s.setError} reload={s.loadDetail} />}
+          ? <CoordinatorRecord key={active} task={byId.get(active)!} />
+          : <AgentChat key={active} task={byId.get(active)!} info={detail.models?.[active]} accounts={s.accounts} logTick={s.logTick} onError={s.setError} reload={s.loadDetail} />}
     </aside>
   );
 }
@@ -97,18 +90,31 @@ function Conversations({ project, s, tabs, byId, active, viewing, onActivate, on
   const busy = Object.keys(s.thinking).length > 0;
   const openTasks = tabs.map(id => byId.get(id)).filter((t): t is Task => !!t);
   const total = s.sessions.length + openTasks.length;
+  const back = task ? s.sessions.find(x => x.id === task.originSessionId) ?? current : undefined;
 
   return (
     <div className={`convs ${open ? 'open' : ''}`}>
       <div className="convs-head">
-        <button className="convs-toggle" aria-expanded={open} onClick={() => setOpen(o => !o)} title={open ? 'Hide conversations' : 'Show all conversations'}>
-          <span className="convs-chev"><Ic i={ChevronRight} size={14} /></span>
-          {task
-            ? <><Dot state={task.status} /><span className="num convs-id">T{task.seq}</span><span className="convs-title">{task.title}</span></>
-            : <><Dot state={busy ? 'running' : 'idle'} /><span className="convs-id">Coordinator</span><span className="convs-title">{current?.title || 'New chat'}</span></>}
-          {!open && unread > 0 && <span className="unread-dot" title={`${unread} unread`}>{unread > 9 ? '9+' : unread}</span>}
-          {!open && total > 1 && <span className="convs-count num" title="Conversations">{total}</span>}
-        </button>
+        {back ? (
+          // On an agent the row names the coordinator chat it came from (else the current one); clicking it goes back there.
+          <div className="convs-toggle convs-split">
+            <button className="convs-chev-btn" aria-expanded={open} aria-label={open ? 'Hide conversations' : 'Show all conversations'} title={open ? 'Hide conversations' : 'Show all conversations'} onClick={() => setOpen(o => !o)}>
+              <span className="convs-chev"><Ic i={ChevronRight} size={14} /></span>
+            </button>
+            <button className="convs-back" title="Back to this chat" onClick={() => pick(back.id)}>
+              <Dot state={s.thinking[back.id] ? 'running' : 'idle'} /><span className="convs-id">Coordinator</span><span className="convs-title">{back.title || 'New chat'}</span>
+              {!open && unread > 0 && <span className="unread-dot" title={`${unread} unread`}>{unread > 9 ? '9+' : unread}</span>}
+              {!open && total > 1 && <span className="convs-count num" title="Conversations">{total}</span>}
+            </button>
+          </div>
+        ) : (
+          <button className="convs-toggle" aria-expanded={open} onClick={() => setOpen(o => !o)} title={open ? 'Hide conversations' : 'Show all conversations'}>
+            <span className="convs-chev"><Ic i={ChevronRight} size={14} /></span>
+            <Dot state={busy ? 'running' : 'idle'} /><span className="convs-id">Coordinator</span><span className="convs-title">{current?.title || 'New chat'}</span>
+            {!open && unread > 0 && <span className="unread-dot" title={`${unread} unread`}>{unread > 9 ? '9+' : unread}</span>}
+            {!open && total > 1 && <span className="convs-count num" title="Conversations">{total}</span>}
+          </button>
+        )}
         {tools}
       </div>
       {open && (
@@ -679,41 +685,16 @@ function askOf(task: Task, run: RunTurns, ri: number, x: TurnRow, ti: number): s
   return x.resuming ? `Retry on ${run.accountId}, continuing the same conversation` : `Attempt ${ri + 1} on ${run.accountId}`;
 }
 
-type Origin = { title: string; open: () => void } | null;
-
-const FromChat = ({ origin }: { origin: Origin }) => origin && (
-  <span><button className="link-btn" title="Open the chat this came from" onClick={origin.open}>From chat: {origin.title}</button></span>
-);
-
-/** Chat work without a Request can become one: it moves there with its review and fix sub-tasks. */
-function TaskLinks({ task, requests, byId, onOpen, reload, onError }: { task: Task; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; reload: () => void; onError: (e: string) => void }) {
-  const [busy, setBusy] = useState(false);
-  const previous = task.follows.map(id => byId.get(id)).filter((t): t is Task => !!t);
-  const request = requests.find(r => r.id === task.requestId);
-  const standalone = !task.requestId && task.adhoc && !task.parentId;
-  if (!previous.length && !request && !standalone) return null;
-  const promote = () => {
-    setBusy(true);
-    api('POST', `/api/tasks/${task.id}/request`, {}).then(reload).catch(e => onError(e.message)).finally(() => setBusy(false));
-  };
-  return <div className="agent-meta">
-    {previous.length > 0 && <span>Builds on {previous.map(p => <button key={p.id} className="link-btn" onClick={() => onOpen(p.id)}>T{p.seq}</button>)}</span>}
-    {request && <span>Request R{request.seq} · {request.title}</span>}
-    {standalone && <span><button className="link-btn" disabled={busy} title="Move this task into a Request of its own, to add a charter, follow-ups and acceptance" onClick={promote}>Create Request</button></span>}
-  </div>;
-}
-
 /** Work the coordinator did itself: its commit message and the files it changed. There is no agent run to show. */
-function CoordinatorRecord({ task, origin, requests, byId, onOpen, reload, onError }: { task: Task; origin: Origin; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; reload: () => void; onError: (e: string) => void }) {
+function CoordinatorRecord({ task }: { task: Task }) {
   const body = task.description.split(/\r?\n/).slice(1).join('\n').trim();
   return (
     <div className="chat agent">
       <header className="agent-head">
         <div className="agent-title"><Dot state={task.status} /><span className="num">T{task.seq}</span><span className="agent-name" title={task.title}>{task.title}</span></div>
         <div className="agent-meta">
-          <span>Coordinator edit</span><span>{timeAgo(task.updatedAt)}</span><FromChat origin={origin} />
+          <span>Coordinator edit</span><span>{timeAgo(task.updatedAt)}</span>
         </div>
-        <TaskLinks task={task} requests={requests} byId={byId} onOpen={onOpen} reload={reload} onError={onError} />
       </header>
       <div className="stream record">
         {body && <Markdown className="record-body" text={body} />}
@@ -724,7 +705,7 @@ function CoordinatorRecord({ task, origin, requests, byId, onOpen, reload, onErr
   );
 }
 
-function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTick, onError, reload }: { task: Task; origin: Origin; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; info: TaskModelInfo | undefined; accounts: Account[]; logTick: number; onError: (e: string) => void; reload: () => void }) {
+function AgentChat({ task, info, accounts, logTick, onError, reload }: { task: Task; info: TaskModelInfo | undefined; accounts: Account[]; logTick: number; onError: (e: string) => void; reload: () => void }) {
   const [runs, setRuns] = useState<RunTurns[] | null>(null);
   const [text, setText] = useDraft(`task:${task.id}`);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -789,13 +770,9 @@ function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTi
           {canCancel && <TipButton icon={Square} label="Cancel task" danger onClick={() => void act('cancel')} />}
         </div>
         <div className="agent-meta">
-          <span>{task.role}</span><span>{label(task.status)}</span>
-          {acct && <span>{acct.label || acct.id}</span>}
-          {task.attempts > 1 && <span className="num">attempt {task.attempts}</span>}
-          <FromChat origin={origin} />
+          <span>{task.role}</span>
           {total && <span><TokenStat total={total} runs={(runs ?? []).filter(x => x.usage).length} run={lastRun?.usage} /></span>}
         </div>
-        <TaskLinks task={task} requests={requests} byId={byId} onOpen={onOpen} reload={reload} onError={onError} />
       </header>
 
       <div className="stream" ref={follow.ref} onScroll={follow.onScroll}>

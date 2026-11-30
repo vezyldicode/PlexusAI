@@ -1244,3 +1244,10 @@ a.button { text-decoration: none; }
 /* What the coordinator says along the way reads quieter than its answer. */
 .step-text { font-size: 13px; line-height: 20px; color: var(--text-2); }
 .step-text strong { color: var(--text-2); }
+/* On an agent the head row is two buttons: the chevron opens the list, the rest goes back to the coordinator chat. */
+.convs-split { display: flex; align-items: center; gap: 0; padding: 0; }
+.convs-split:hover { background: transparent; }
+.convs-split > button { height: 36px; background: transparent; border-color: transparent; box-shadow: none; font-weight: 400; }
+.convs-split > button:hover { background: var(--card); }
+.convs-chev-btn { flex: none; width: 30px; padding: 0; justify-content: center; }
+.convs-back { flex: 1; min-width: 0; justify-content: flex-start; gap: 8px; padding: 0 8px 0 4px; }
