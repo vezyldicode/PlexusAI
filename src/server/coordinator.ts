@@ -7,7 +7,8 @@ import type { McpServerSpec } from './adapters/types.ts';
 import { parsePlan } from './adapters/plan.ts';
 import { plexusMcp } from './mcp/spec.ts';
 import { addUsage } from './usage.ts';
-import { autoTitle, defaultSession, listSessions, mustSession, setCliSession, setSessionCoordinator } from './chat.ts';
+import { autoTitle, defaultSession, listSessions, mustSession, setCliSession, setSessionCoordinator, updateSession } from './chat.ts';
+import { closeRequest, createRequest, findRequest, listRequests, reopenRequest } from './requests.ts';
 import { now } from './db.ts';
 import { effortForRun } from './models.ts';
 import { bus, recentEvents } from './events.ts';
@@ -46,8 +47,15 @@ export function eventLine(e: { type: string; data: any; createdAt: string }): st
  */
 const TASK_LIFECYCLE = new Set(['task.created', 'task.updated', 'task.started', 'task.result', 'task.merged']);
 
-export function statusDigest(projectId: string, since?: string | null): StatusDigest {
+export function statusDigest(projectId: string, since?: string | null, sessionId?: string | null): StatusDigest {
   const tasks = listTasks(projectId);
+  const sessions = listSessions(projectId, true);
+  const current = sessions.find(s => s.id === sessionId)?.requestId;
+  const requests = listRequests(projectId).filter(r => r.status === 'open').map(r => {
+    const work = tasks.filter(t => t.requestId === r.id);
+    const chats = sessions.filter(s => s.requestId === r.id || work.some(t => t.originSessionId === s.id));
+    return `R${r.seq} ${JSON.stringify(r.title)}${r.id === current ? ' (default)' : ''} · ${work.map(shortId).join(',') || '-'} · sessions: ${chats.map(s => s.title || s.id).join(', ') || '-'}`;
+  }).join('\n');
   const active = tasks.filter(t => !['done', 'cancelled'].includes(t.status));
   const fmt = (t: Task) => `${shortId(t)} [${t.status}] (${t.role}${t.accountId ? ` @${t.accountId}` : ''}${t.pinnedAccountId ? ` pin:${t.pinnedAccountId}` : ''}) ${t.title}` +
     `${t.deps.length ? ` deps:${t.deps.map(d => d.split('-').pop()).join(',')}` : ''}${t.paths.length ? ` paths:${t.paths.slice(0, 4).join(',')}` : ''}${t.error ? ` — ${t.error.slice(0, 150)}` : ''}`;
@@ -65,6 +73,7 @@ export function statusDigest(projectId: string, since?: string | null): StatusDi
     accounts: accounts || '(no accounts)',
     events: events || '(none)',
     counts: JSON.stringify(countByStatus(projectId)),
+    requests,
   };
 }
 
@@ -85,7 +94,7 @@ export function parseCoordinatorOutput(text: string): CoordinatorOutput | null {
 
 /**
  * The single agent a new chat request can continue: the last solo task of the same chat session, if its conversation is
- * still cheap to resume. Another session's agent worked on another request, so its conversation is not reused here.
+ * still cheap to resume. Conversation reuse stays scoped to the chat, independently of Request grouping.
  */
 function soloLane(projectId: string, sessionId?: string | null): Task | null {
   const last = listTasks(projectId).filter(t => t.kind === 'solo' && t.status === 'done' && t.cliSessionId && (!sessionId || t.originSessionId === sessionId)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
@@ -131,7 +140,26 @@ function unfinishedPipeline(projectId: string): Task[] {
 export function applyActions(projectId: string, actions: CoordinatorAction[], by = 'coordinator', sessionId?: string | null, turn?: { ctx: number; at: string }): string[] {
   const p = mustProject(projectId);
   const done: string[] = [];
-  const task = (ref: string) => { const t = findTask(projectId, ref); if (!t) throw new Error(`unknown task ${ref}`); return t; };
+  const task = (ref: string) => { const t = findTask(projectId, ref); if (!t || t.projectId !== projectId) throw new Error(`unknown task ${ref}`); return t; };
+  const session = () => {
+    const s = sessionId ? mustSession(sessionId) : null;
+    if (s && s.projectId !== projectId) throw new Error('chat session belongs to another project');
+    return s;
+  };
+  const request = (ref: string) => {
+    const r = findRequest(projectId, ref);
+    if (!r) throw new Error(`unknown request ${ref}`);
+    return r;
+  };
+  const workRequest = (ref: string | undefined, title: string): string | null => {
+    const s = session();
+    if (ref === undefined && !s) return null;
+    // Keep the supplied task/chat title verbatim, including the user's language; existing titles stay untouched.
+    const r = ref === 'new' || (ref === undefined && !s?.requestId) ? createRequest(projectId, { title }) : request(ref ?? s!.requestId!);
+    if (r.status === 'closed') reopenRequest(r.id);
+    if (s && s.requestId !== r.id) updateSession(s.id, { requestId: r.id });
+    return r.id;
+  };
   for (const a of actions) {
     try {
       switch (a.type) {
@@ -145,6 +173,8 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
         case 'stop': orchestrator.stop(projectId, sessionId); done.push('stopped'); break;
         case 'add_task': {
           validateTaskAttachments(sessionId, attachedIds(a));
+          const follows = a.follows !== undefined ? task(a.follows).id : null;
+          const requestId = workRequest(a.request, a.title);
           const status = mustProject(projectId).status;
           // The pipeline is paused / stopped / not started: the task is part of this chat request. It runs now (with its
           // review, fixes and merge) and the rest of the pipeline stays as it is. It can only wait for finished work or
@@ -153,7 +183,7 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           const refs = a.depends_on.map(d => findTask(projectId, d)).filter((x): x is Task => !!x);
           const kept = request ? refs.filter(d => d.adhoc || d.status === 'done') : refs;
           const dropped = refs.filter(d => !kept.includes(d));
-          const t = createTask(projectId, { title: a.title, description: a.description, role: a.role, kind: a.role === 'implementer' ? 'build' : 'custom', deps: kept.map(d => d.id), priority: a.priority ?? 70, originSessionId: sessionId, adhoc: request });
+          const t = createTask(projectId, { title: a.title, description: a.description, role: a.role, kind: a.role === 'implementer' ? 'build' : 'custom', deps: kept.map(d => d.id), priority: a.priority ?? 70, originSessionId: sessionId, adhoc: request, requestId, follows });
           copyTaskAttachments(sessionId, attachedIds(a), t.id);
           done.push(`added ${shortId(t)} "${t.title}"${request ? ` (runs now for this request; the ${status} pipeline is not touched)` : ''}` +
             (dropped.length ? `; not waiting for ${dropped.map(shortId).join(', ')} (paused pipeline work)` : ''));
@@ -167,10 +197,13 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           // it can (it knows what was just investigated and agreed); otherwise it continues the last single agent when that
           // one is still cheap to resume (it knows the code already), unless asked for a fresh one.
           const pin = a.account ? accountRef(a.account) : null;
+          // Reusing the last agent's conversation (soloLane) is not "follows": only an explicit follows links the tasks.
+          const follows = a.follows !== undefined ? task(a.follows).id : null;
+          const requestId = workRequest(a.request, a.title);
           const fork = a.fresh ? null : coordinatorFork(projectId, sessionId, turn);
           const forkOk = fork && (!pin || pin === fork.cliAccountId);
           const lane = a.fresh || forkOk ? null : soloLane(projectId, sessionId);
-          const t = createTask(projectId, { title: a.title, description: a.description, role: 'solo', kind: 'solo', priority: 75, originSessionId: sessionId, adhoc: true, laneFrom: lane, pinnedAccountId: pin });
+          const t = createTask(projectId, { title: a.title, description: a.description, role: 'solo', kind: 'solo', priority: 75, originSessionId: sessionId, adhoc: true, laneFrom: lane, pinnedAccountId: pin, requestId, follows });
           copyTaskAttachments(sessionId, attachedIds(a), t.id);
           if (forkOk) updateTask(t.id, fork!, true);
           done.push(`${shortId(t)} "${t.title}" started (single agent${forkOk ? ', continuing from this conversation' : t.laneFrom && lane ? `, continuing ${shortId(lane)}'s conversation` : ''})`);
@@ -179,11 +212,29 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
         }
         case 'continue_task': {
           const prev = task(a.task_id);
-          const t = orchestrator.continueTask(prev.id, a.instructions, a.title, sessionId, false, attachedIds(a));
+          session();
+          const follows = a.follows !== undefined ? task(a.follows).id : undefined;
+          const t = orchestrator.continueTask(prev.id, a.instructions, a.title, sessionId, false, attachedIds(a), follows);
           done.push(t.id === prev.id ? `message queued for ${shortId(prev)} (still active)` : `${shortId(t)} continues ${shortId(prev)}${t.laneFrom ? ' in its conversation' : ''}`);
           break;
         }
         case 'send_message': { const t = task(a.task_id); const copied = copyTaskAttachments(sessionId, attachedIds(a), t.id); orchestrator.sendMessage(t.id, [a.text, attachmentNote(copied)].filter(Boolean).join('\n')); done.push(`message for ${shortId(t)} queued`); break; }
+        case 'close_request': { const r = request(a.request); closeRequest(r.id); done.push(`closed R${r.seq}`); break; }
+        case 'reopen_request': { const r = request(a.request); reopenRequest(r.id); done.push(`reopened R${r.seq}`); break; }
+        case 'move_task': {
+          const t = task(a.task_id), r = request(a.request);
+          updateTask(t.id, { requestId: r.id });
+          done.push(`moved ${shortId(t)} to R${r.seq}`);
+          break;
+        }
+        case 'set_session_request': {
+          const s = session();
+          if (!s) throw new Error('chat session is required');
+          if (a.request === 'none') updateSession(s.id, { requestId: null });
+          else workRequest(a.request, s.title || 'New request');
+          done.push(`session request set to ${a.request}`);
+          break;
+        }
         case 'assign_account': {
           const t = task(a.task_id);
           const id = accountRef(a.account);
@@ -234,9 +285,13 @@ export function recordCoordinatorWork(projectId: string, how: 'main' | 'workspac
   const msg = message.trim() || (how === 'main' ? 'Coordinator edit' : 'Coordinator change');
   if (!files.length) return null;
   const where = how === 'main' ? 'Edited in the project folder' : 'Merged from the coordinator worktree';
+  const session = sessionId ? mustSession(sessionId) : null;
+  if (session && session.projectId !== projectId) throw new Error('chat session belongs to another project');
+  const request = session?.requestId ? findRequest(projectId, session.requestId) : null;
+  if (request?.status === 'closed') reopenRequest(request.id);
   const t = createTask(projectId, {
     title: msg.split(/\r?\n/)[0].slice(0, 120), description: msg, role: 'coordinator', kind: 'coordinator', adhoc: true,
-    priority: 0, paths: files, originSessionId: sessionId ?? null,
+    priority: 0, paths: files, originSessionId: sessionId ?? null, requestId: session?.requestId ?? null,
   });
   return setStatus(t.id, 'done', { result: AgentResultSchema.parse({ status: 'done', summary: `${where}: ${files.length} file${files.length === 1 ? '' : 's'} changed.` }) });
 }
@@ -531,8 +586,8 @@ async function answer(projectId: string, sessionId: string, userMsgId: number, t
   const available = sessionRefs(sessionId);
   const fmtSize = (n?: number) => n == null ? '' : n < 1024 ? `, ${n} B` : n < 1024 * 1024 ? `, ${Math.max(1, Math.round(n / 1024))} KB` : `, ${(n / 1024 / 1024).toFixed(1)} MB`;
   const attachmentIndex = available.length ? `\n\n# CHAT ATTACHMENTS\n${available.map(x => `${x.id}: ${x.name} (${x.kind === 'image' ? 'image' : x.mime}${fmtSize(x.size)}) ${x.path}`).join('\n')}` : '';
-  const fullPrompt = () => buildCoordinatorPrompt(p, statusDigest(projectId), listMessages(projectId, Math.max(40, appConfig().chatHistoryMessages * 2), sessionId).filter(m => m.id < userMsgId), text);
-  const deltaPrompt = () => buildCoordinatorTurnPrompt(p, statusDigest(projectId, lastReply?.createdAt ?? null),
+  const fullPrompt = () => buildCoordinatorPrompt(p, statusDigest(projectId, null, sessionId), listMessages(projectId, Math.max(40, appConfig().chatHistoryMessages * 2), sessionId).filter(m => m.id < userMsgId), text);
+  const deltaPrompt = () => buildCoordinatorTurnPrompt(p, statusDigest(projectId, lastReply?.createdAt ?? null, sessionId),
     messagesAfter(sessionId, session.cliSyncedMessageId, userMsgId).filter(m => !(m.author === 'coordinator' && m.meta?.cli)), text, tools);
   const activity: ChatActivity = { tools: [], plan: null };
   const attempt = (resumeId: string | undefined, tag: string) => {

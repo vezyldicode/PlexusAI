@@ -21,6 +21,7 @@ import {
 import { deleteRole, listRoles, resetRole, saveRole } from './roles.ts';
 import { createSkill, deleteSkill, installSkill, listSkills, removeTemp, setSkillEnabled, skillFiles } from './skills.ts';
 import { countByStatus, findTask, getTask, listRuns, listTasks, shortId, updateTask } from './tasks.ts';
+import { closeRequest, getRequest, listRequests, reopenRequest, updateRequest } from './requests.ts';
 import type { Run } from '../shared/types.ts';
 import { projectUsage } from './usage.ts';
 import { readLogTurns, turnMessages } from './runlog.ts';
@@ -106,6 +107,14 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
 
   const id = (req: FastifyRequest) => (req.params as any).id as string;
   const body = (req: FastifyRequest) => (req.body ?? {}) as any;
+  const requestIdFor = (projectId: string, value: unknown): string | null => {
+    if (value === null) return null;
+    if (typeof value !== 'string') throw new Error('requestId must be a request id or null');
+    const r = getRequest(value);
+    if (!r) throw new Error(`no such request ${value}`);
+    if (r.projectId !== projectId) throw new Error('request belongs to another project');
+    return r.id;
+  };
 
   app.get('/api/health', async () => ({ ok: true, app: 'plexus' }));
   // Graceful stop (running agents are interrupted and resume on next start).
@@ -212,8 +221,11 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   // ---- coordinator tools (the plexus MCP server calls these)
   app.get('/api/projects/:id/status-digest', async req => {
     const p = mustProject(id(req));
-    const s = statusDigest(p.id);
-    return { text: `Project ${p.name} · status: ${p.status} · phase: ${p.phase} · main branch: ${p.mainBranch}\nTask counts: ${s.counts}\n\n## Tasks\n${s.tasks}\n\n## Accounts\n${s.accounts}\n\n## Recent events\n${s.events}` };
+    const sid = (req.query as any)?.session;
+    const session = sid ? mustSession(String(sid)) : null;
+    if (session && session.projectId !== p.id) throw new Error('chat session belongs to another project');
+    const s = statusDigest(p.id, null, session?.id);
+    return { text: `Project ${p.name} · status: ${p.status} · phase: ${p.phase} · main branch: ${p.mainBranch}\nTask counts: ${s.counts}${s.requests ? `\n\n## Requests\n${s.requests}` : ''}\n\n## Tasks\n${s.tasks}\n\n## Accounts\n${s.accounts}\n\n## Recent events\n${s.events}` };
   });
   const taskRef = (req: FastifyRequest) => {
     const t = findTask(id(req), String((req.params as any).ref));
@@ -257,6 +269,18 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   });
   app.get('/api/projects/:id/events', async req => recentEvents(id(req), Number((req.query as any).limit ?? 300)));
 
+  // ---- requests
+  app.get('/api/projects/:id/requests', async req => { mustProject(id(req)); return listRequests(id(req)); });
+  app.patch('/api/requests/:id', async req => {
+    const b = body(req);
+    if (!getRequest(id(req))) throw new Error('no such request');
+    if ('title' in b && typeof b.title !== 'string') throw new Error('title must be a string');
+    if ('status' in b && !['open', 'closed'].includes(b.status)) throw new Error('status must be open or closed');
+    if ('title' in b) updateRequest(id(req), { title: b.title });
+    if ('status' in b) return b.status === 'closed' ? closeRequest(id(req)) : reopenRequest(id(req));
+    return getRequest(id(req));
+  });
+
   // ---- chat
   // Messages of the whole project, or of one chat session (?session=<id>).
   app.get('/api/projects/:id/messages', async req => listMessages(id(req), 300, (req.query as any)?.session || null));
@@ -264,7 +288,9 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   app.post('/api/projects/:id/chat-sessions', async req => { mustProject(id(req)); return createSession(id(req), String(body(req).title ?? '')); });
   app.patch('/api/chat-sessions/:id', async req => {
     const b = body(req);
-    return updateSession(id(req), { ...(b.title !== undefined && { title: String(b.title) }), ...(b.archived !== undefined && { archived: !!b.archived }) });
+    const s = mustSession(id(req));
+    return updateSession(s.id, { ...(b.title !== undefined && { title: String(b.title) }), ...(b.archived !== undefined && { archived: !!b.archived }),
+      ...('requestId' in b && { requestId: requestIdFor(s.projectId, b.requestId) }) });
   });
   app.delete('/api/chat-sessions/:id', async req => {
     const s = mustSession(id(req));
@@ -388,7 +414,8 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
       pin = b.pinnedAccountId ? String(b.pinnedAccountId) : null;
       if (pin && !listAccounts().some(a => a.id === pin)) throw new Error(`unknown account ${pin}`);
     }
-    return updateTask(t.id, { ...(b.priority !== undefined && { priority: Number(b.priority) }), ...(b.description !== undefined && { description: String(b.description) }), ...(b.title !== undefined && { title: String(b.title) }), ...(b.models && typeof b.models === 'object' && { models: cleanModels(b.models) }), ...(b.efforts && typeof b.efforts === 'object' && { efforts: cleanEfforts(b.efforts) }), ...(pin !== undefined && { pinnedAccountId: pin }) });
+    return updateTask(t.id, { ...(b.priority !== undefined && { priority: Number(b.priority) }), ...(b.description !== undefined && { description: String(b.description) }), ...(b.title !== undefined && { title: String(b.title) }), ...(b.models && typeof b.models === 'object' && { models: cleanModels(b.models) }), ...(b.efforts && typeof b.efforts === 'object' && { efforts: cleanEfforts(b.efforts) }), ...(pin !== undefined && { pinnedAccountId: pin }),
+      ...('requestId' in b && { requestId: requestIdFor(t.projectId, b.requestId) }) });
   });
   app.post('/api/tasks/:id/cancel', async req => { orchestrator.cancelTask(id(req)); return getTask(id(req)); });
   app.post('/api/tasks/:id/retry', async req => { orchestrator.retryTask(id(req)); return getTask(id(req)); });

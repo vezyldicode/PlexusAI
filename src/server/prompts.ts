@@ -227,11 +227,11 @@ Do not start anything new. Now, in a few steps:
 ${metaBlock(role, t)}`;
 }
 
-export interface StatusDigest { tasks: string; accounts: string; events: string; counts: string }
+export interface StatusDigest { tasks: string; accounts: string; events: string; counts: string; requests?: string }
 
 const COORDINATOR_META = `<!-- plexus-meta\nrole: coordinator\nkind: coordinator\ntask_id: chat\nresult_file: none\n-->`;
 const statusSection = (p: Project, status: StatusDigest, title = 'STATUS') =>
-  `# ${title}\nProject status: ${p.status} · phase: ${p.phase}\nTask counts: ${status.counts}\n\n## Tasks\n${status.tasks}\n\n## Accounts\n${status.accounts}\n\n## Recent events\n${status.events}`;
+  `# ${title}\nProject status: ${p.status} · phase: ${p.phase}\nTask counts: ${status.counts}${status.requests ? `\n\n## Requests\n${status.requests}` : ''}\n\n## Tasks\n${status.tasks}\n\n## Accounts\n${status.accounts}\n\n## Recent events\n${status.events}`;
 const fmtMsg = (m: ChatMessage) => `[${m.author}] ${head(m.text, appConfig().chatMessageChars)}`;
 
 /** Where things are and how the coordinator acts: with the plexus tools when the CLI loaded them, else with JSON actions. */
@@ -310,21 +310,28 @@ export function buildCoordinatorPrompt(p: Project, status: StatusDigest, history
 function coordinatorOutput(tools: boolean): string {
   return `# OUTPUT
 When work depends on a file the user attached (a screenshot or design to match, a log, a spec, a data file...; see CHAT ATTACHMENTS), include its id in the task action's optional "attachments" array: the agent gets the file. Omit it only if the file merely selected an option and everything needed is fully written in the description. If unsure, include it.
+## Requests
+Name new Requests in the language the user writes in, not English by default. New Requests inherit the task title: write solo_task and add_task titles in the user's language, preserving technical names. Do not rename existing Requests when the language changes. set_session_request with "new" inherits the chat title, so keep that title in the user's language too.
+solo_task/add_task/continue_task accept optional "request":"R3"|"new" and "follows":"T15" (the task this fixes/continues). Chat work uses this session's default request automatically; clearly different work uses "new". If work matches an open request from another session, ask the user before creating a task. A user message naming #R3 means request "R3". Selecting a request makes it this session's default and reopens it; continue_task always keeps the original task's request, ignoring "request".
 End with ONLY one JSON object (no prose after it):
 { "reply": "your answer to the user", "actions": [ ... ], "proposal": null | { "summary": "what will change and why", "actions": [ ... ] } }
 "actions" are applied after your reply${tools ? '; do not repeat what you already did with the plexus tools' : ''}. Action types:
 {"type":"pause"}
 {"type":"stop"}
 {"type":"resume"} → continues every unfinished pipeline task: only when the user wants the project itself to continue (with unfinished tasks, as a proposal); never to get a request done, which the other actions do while the project is paused, stopped or idle.
-{"type":"solo_task","title":"...","description":"what to change, where (files, functions, the cause you found), and 2-5 checks that say it is done","account":"optional account id"} → ONE agent (your model, own worktree, tests, self-review, merge); runs even when the project is idle, paused or finished. Checks are commands the repo already runs (build, typecheck, tests), never screenshots, demo data, a running server, new test infrastructure, data models or endpoints the request does not need. Work larger than one session: a first slice, and name the rest.
+{"type":"solo_task","title":"short title in the user's language","description":"what to change, where (files, functions, the cause you found), and 2-5 checks that say it is done","account":"optional account id"} → ONE agent (your model, own worktree, tests, self-review, merge); runs even when the project is idle, paused or finished. Checks are commands the repo already runs (build, typecheck, tests), never screenshots, demo data, a running server, new test infrastructure, data models or endpoints the request does not need. Work larger than one session: a first slice, and name the rest.
 {"type":"continue_task","task_id":"T5","instructions":"what to do next"} → more work for the agent that did T5, in its conversation and worktree.
 {"type":"send_message","task_id":"T5","text":"..."} → delivered to that agent at the start of its next run.
-{"type":"add_task","title":"...","description":"...","role":"implementer","depends_on":["T3"],"priority":50} → a team-pipeline task; while the project is paused, stopped or idle it runs right away with its review, fixes and merge, and can only depend on finished tasks or tasks of the same request.
+{"type":"add_task","title":"short title in the user's language","description":"...","role":"implementer","depends_on":["T3"],"priority":50} → a team-pipeline task; while the project is paused, stopped or idle it runs right away with its review, fixes and merge, and can only depend on finished tasks or tasks of the same request.
 {"type":"assign_account","task_id":"T5","account":"claude-01"} → "auto" clears it; another account takes over while it cannot run.
 {"type":"cancel_task","task_id":"T5"}
 {"type":"retry_task","task_id":"T5"}
 {"type":"reprioritize","task_id":"T5","priority":90}
 {"type":"update_task","task_id":"T5","description":"new description"}
+{"type":"close_request","request":"R3"}
+{"type":"reopen_request","request":"R3"}
+{"type":"move_task","task_id":"T5","request":"R3"} → reassign only this task.
+{"type":"set_session_request","request":"R3"} → select a default; "new" creates one, "none" clears it.
 {"type":"record_decision","title":"...","decision":"...","rationale":"..."}
 {"type":"add_directive","text":"instruction to follow from now on","for":["coordinator" | "agents" | role names],"paths":["optional globs"]}
 {"type":"remove_directive","match":"text in it"}

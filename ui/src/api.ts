@@ -1,3 +1,5 @@
+import type { Request } from './types.ts';
+
 declare const __DEV_TOKEN__: string;
 declare global { interface Window { PLEXUS_TOKEN?: string } }
 
@@ -13,6 +15,8 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
   if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
   return j as T;
 }
+
+export const projectRequests = (projectId: string) => api<Request[]>('GET', `/api/projects/${projectId}/requests`);
 
 export interface PlexusEvent { id: number; projectId: string | null; type: string; data: any; createdAt: string }
 

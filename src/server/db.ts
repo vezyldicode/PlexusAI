@@ -84,6 +84,15 @@ const MIGRATIONS: string[] = [
    ALTER TABLE chat_sessions ADD COLUMN coord_effort TEXT;`,
   // Whether that account was picked automatically (the picker shows Automatic) or chosen by the user for this session.
   `ALTER TABLE chat_sessions ADD COLUMN coord_auto INTEGER NOT NULL DEFAULT 1;`,
+  // Chat requests group work independently of a chat session or reusable agent lane. Old work stays unassigned.
+  `CREATE TABLE requests (
+     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, seq INTEGER NOT NULL, title TEXT NOT NULL,
+     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT,
+     UNIQUE(project_id, seq));
+   ALTER TABLE tasks ADD COLUMN request_id TEXT;
+   ALTER TABLE tasks ADD COLUMN follows TEXT;
+   ALTER TABLE chat_sessions ADD COLUMN request_id TEXT;`,
 ];
 
 export function getDb(): DatabaseSync {

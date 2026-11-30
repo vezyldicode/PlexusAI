@@ -2,7 +2,8 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import { join, relative } from 'node:path';
 import type { Account, AgentResult, Project, Task } from '../shared/types.ts';
 import { listAccounts, releaseCooldowns } from './accounts.ts';
-import { setControlSession } from './chat.ts';
+import { mustSession, setControlSession, updateSession } from './chat.ts';
+import { getRequest, reopenRequest } from './requests.ts';
 import { getDb, now } from './db.ts';
 import { bus } from './events.ts';
 import {
@@ -246,10 +247,19 @@ export class Orchestrator {
    * More work for the agent that did `id`: a new task that continues its CLI conversation in the same worktree path
    * (a lane), so the agent does not re-read the project. Code-writing kinds continue as single-agent work.
    */
-  continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[]): Task {
+  continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[], follows?: string): Task {
     const prev = getTask(id);
     if (!prev) throw new Error('no such task');
     validateTaskAttachments(sessionId, attachments);
+    const session = sessionId ? mustSession(sessionId) : null;
+    if (session && session.projectId !== prev.projectId) throw new Error('chat session belongs to another project');
+    if (follows) {
+      const prior = getTask(follows);
+      if (!prior || prior.projectId !== prev.projectId) throw new Error(`unknown task ${follows}`);
+    }
+    if (prev.requestId && getRequest(prev.requestId)?.status === 'closed') reopenRequest(prev.requestId);
+    // A task without a Request (older work) leaves the session's default as it is.
+    if (session && prev.requestId && session.requestId !== prev.requestId) updateSession(session.id, { requestId: prev.requestId });
     if (ACTIVE.includes(prev.status) && prev.status !== 'blocked') {
       // Still running or queued: the instructions go to its inbox instead.
       const copied = copyTaskAttachments(sessionId, attachments, prev.id);
@@ -258,7 +268,7 @@ export class Orchestrator {
     const t = createTask(prev.projectId, {
       title: title || `${fromUser ? USER_FOLLOW_UP : 'Continue '}${shortId(prev)}: ${instructions.split('\n')[0].slice(0, 60)}`, description: instructions,
       role: 'solo', kind: 'solo', priority: 80, adhoc: true, originSessionId: sessionId ?? prev.originSessionId, laneFrom: prev,
-      paths: prev.paths, pinnedAccountId: prev.pinnedAccountId,
+      paths: prev.paths, pinnedAccountId: prev.pinnedAccountId, requestId: prev.requestId, follows: follows ?? prev.id,
     });
     copyTaskAttachments(sessionId, attachments, t.id);
     // The model and effort chosen for that agent carry over to its continuation.
@@ -307,6 +317,7 @@ export class Orchestrator {
    * notice and integrator task (folderConflict); a write that raced with the user's typing is retried by itself.
    */
   private reportSync(p: Project, r: MergeOutcome, t?: Task) {
+    if (r.ok && r.droppedPaths?.length) postMessage(p.id, 'system', `Dropped local Plexus paths from merge: ${r.droppedPaths.join(', ')}`, { taskId: t?.id });
     if (r.ok && r.sync && !r.sync.ok && r.sync.busy) bus.emitEvent('checkout.busy', p.id, { task: t?.id ?? null, files: r.sync.conflicts.slice(0, 20) });
   }
 
@@ -920,7 +931,13 @@ export class Orchestrator {
   /** decisions.md is past the project's threshold: queue one librarian task to compact it (decisions are in every planner/architect prompt). */
   maybeCompactDecisions(p: Project) {
     const limit = p.settings.decisionsCompactAt;
-    if (!limit || readMemory(p, 'decisions.md').length <= limit) return;
+    const length = readMemory(p, 'decisions.md').length;
+    if (!limit || length <= limit) return;
+    // Completion messages retain the actual output size, including decisions added during compaction, across restarts.
+    const last = getDb().prepare(`SELECT text FROM messages WHERE project_id = ? AND author = 'system'
+      AND text LIKE 'Decision log compacted:%' ORDER BY id DESC LIMIT 1`).get(p.id) as { text: string } | undefined;
+    const postCompactLength = Number(last?.text.match(/→ (\d+) chars\)/)?.[1] ?? 0);
+    if (postCompactLength && length <= Math.max(limit, postCompactLength + limit / 2)) return;
     if (listTasks(p.id).some(x => x.kind === 'compact' && ACTIVE.includes(x.status))) return;
     createTask(p.id, {
       title: 'Compact the decision log', role: 'librarian', kind: 'compact', priority: 97,

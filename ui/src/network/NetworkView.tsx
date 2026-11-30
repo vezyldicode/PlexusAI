@@ -1,15 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, EyeOff, Maximize2, Minus, Plus } from 'lucide-react';
+import { ChevronRight, Eye, EyeOff, Maximize2, MessageSquare, MessageSquarePlus, Minus, Plus } from 'lucide-react';
 import { api, timeAgo } from '../api.ts';
 import type { LogLine, ProjectDetail } from '../store.ts';
-import type { Account, Provider, Role, Task } from '../types.ts';
+import type { Account, ChatSession, Provider, Request, Role, Task } from '../types.ts';
 import { Dot, Ic, label, Tokens } from '../ui.tsx';
 import { COORD_H, COORD_W, COORDINATOR, layout, NODE_H, NODE_W, originOf, type NodeBox } from './layout.ts';
 import { EffortSelect, ModelDatalist, shownModel, useModels } from '../models.tsx';
 import { modelLabel } from '../settings.tsx';
+import { requestDrop } from './drop.ts';
 
 interface Props {
   detail: ProjectDetail;
+  requests: Request[];
+  sessions: ChatSession[];
+  onSession: (id: string) => void;
+  reloadSessions: () => void;
   accounts: Account[];
   lastLine: Record<string, LogLine>;
   thinking: string | null;
@@ -21,9 +26,48 @@ interface Props {
 
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export function NetworkView({ detail, accounts, lastLine, thinking, active, onOpen, onError, reload }: Props) {
+export function NetworkView({ detail, requests, sessions, onSession, reloadSessions, accounts, lastLine, thinking, active, onOpen, onError, reload }: Props) {
   const [showFinished, setShowFinished] = useState(() => localStorage.getItem('plexus.net.finished') !== '0');
-  const g = useMemo(() => layout(detail.tasks, showFinished), [detail.tasks, showFinished]);
+  const [collapsedRequests, setCollapsedRequests] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const [fontsReady, setFontsReady] = useState(false);
+  useEffect(() => { let live = true; void document.fonts.ready.then(() => { if (live) setFontsReady(true); }); return () => { live = false; }; }, []);
+  const measureTitle = useMemo(() => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    if (ctx) ctx.font = `400 12px ${getComputedStyle(document.body).fontFamily}`;
+    return (title: string) => ctx?.measureText(title).width ?? [...title].length * 8;
+  }, [fontsReady]);
+  const g = useMemo(() => layout(detail.tasks, showFinished, requests, collapsedRequests, measureTitle), [detail.tasks, showFinished, requests, collapsedRequests, measureTitle]);
+  const [sessionMenu, setSessionMenu] = useState<string | null>(null);
+  const [creatingChat, setCreatingChat] = useState<string | null>(null);
+  const openSession = (id: string) => { setSessionMenu(null); onSession(id); onOpen(COORDINATOR); };
+  const newChat = async (requestId: string) => {
+    if (creatingChat) return;
+    setCreatingChat(requestId);
+    try {
+      const session = await api<ChatSession>('POST', `/api/projects/${detail.project.id}/chat-sessions`, {});
+      await api('PATCH', `/api/chat-sessions/${session.id}`, { requestId });
+      reloadSessions();
+      openSession(session.id);
+    } catch (e: any) { onError(e.message); }
+    finally { setCreatingChat(null); }
+  };
+  const [dragged, setDragged] = useState<string | null>(null);
+  const [overLane, setOverLane] = useState<string | null>(null);
+  const dropTarget = (laneRequestId?: string | null) => {
+    const task = detail.tasks.find(t => t.id === dragged);
+    return task?.adhoc ? requestDrop(task.requestId, laneRequestId) : undefined;
+  };
+  const laneDrag = (laneId: string, laneRequestId?: string) => ({
+    onDragOver: (e: React.DragEvent) => { if (dropTarget(laneId === 'chat' ? null : laneRequestId) !== undefined) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; setOverLane(laneId); } },
+    onDragLeave: (e: React.DragEvent) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setOverLane(null); },
+    onDrop: (e: React.DragEvent) => {
+      const destination = dropTarget(laneId === 'chat' ? null : laneRequestId);
+      if (destination === undefined || !dragged) return;
+      e.preventDefault();
+      setOverLane(null); setDragged(null);
+      api('PATCH', `/api/tasks/${dragged}`, { requestId: destination }).then(reload).catch(err => onError(err.message));
+    },
+  });
   const [roles, setRoles] = useState<Role[]>([]);
   useEffect(() => { api<Role[]>('GET', '/api/roles').then(setRoles).catch(() => {}); }, []);
   const roleOf = (t: Task) => roles.find(r => r.name === t.role);
@@ -102,7 +146,8 @@ export function NetworkView({ detail, accounts, lastLine, thinking, active, onOp
   return (
     <div className="net" ref={box}
       onPointerDown={e => {
-        if ((e.target as HTMLElement).closest('.node, .net-tools, .popover')) return;
+        if ((e.target as HTMLElement).closest('.node, .lane-title, .net-tools, .popover')) return;
+        setSessionMenu(null);
         drag.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
         setEdit(null);
@@ -125,10 +170,32 @@ export function NetworkView({ detail, accounts, lastLine, thinking, active, onOp
           ))}
         </svg>
 
+        {g.lanes.map(l => <div key={l.id} className={`lane-drop ${overLane === l.id ? 'target' : ''}`}
+          style={{ left: l.x - 12, top: l.y - 4, width: l.w + 24, height: l.h + 16, pointerEvents: dragged ? 'auto' : 'none' }} {...laneDrag(l.id, l.requestId)} />)}
+
         {g.lanes.map(l => (
-          <div key={l.id} className="lane-title" style={{ left: l.x, top: l.y, maxWidth: Math.max(l.w, NODE_W) }}>
-            <span className="lane-name">{l.title}</span>
-            <span className="lane-meta num">{l.done}/{l.total}</span>
+          <div key={l.id} className={`lane-title ${sessionMenu === l.id ? 'menu-open' : ''} ${overLane === l.id ? 'target' : ''}`} style={{ left: l.x, top: l.y, width: l.w }} {...laneDrag(l.id, l.requestId)}
+            onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setSessionMenu(null); }}
+            onKeyDown={e => { if (e.key === 'Escape') { setSessionMenu(null); e.currentTarget.querySelector<HTMLButtonElement>('.lane-chats-toggle')?.focus(); } }}>
+            {l.requestId ? <button className="lane-name lane-toggle" title={l.title} aria-expanded={!l.collapsed} onClick={() => setCollapsedRequests(prev => {
+              const next = new Map(prev);
+              next.set(l.requestId!, !l.collapsed);
+              return next;
+            })}><Ic i={ChevronRight} size={14} /><span>{l.title}</span></button> : <><span className="lane-name">{l.title}</span><span className="lane-meta num">{l.done}/{l.total}</span></>}
+            {l.requestId && <>
+              <span className="lane-actions">
+                <button className="icon-btn lane-chats-toggle" title="Chats for this Request" aria-label={`Chats for ${l.title}`} aria-expanded={sessionMenu === l.id} aria-controls={`chats-${l.id}`}
+                  onClick={() => setSessionMenu(id => id === l.id ? null : l.id)}><Ic i={MessageSquare} size={14} /></button>
+                <button className="icon-btn" title="New chat for this Request" aria-label={`New chat for ${l.title}`} disabled={!!creatingChat}
+                  onClick={() => void newChat(l.requestId!)}><Ic i={MessageSquarePlus} size={14} /></button>
+              </span>
+              {sessionMenu === l.id && <div className="lane-session-menu" id={`chats-${l.id}`}>
+                {(() => {
+                  const related = sessions.filter(s => s.requestId === l.requestId || detail.tasks.some(t => t.requestId === l.requestId && t.originSessionId === s.id));
+                  return related.length ? related.map(s => <button key={s.id} title={s.title || 'New chat'} onClick={() => openSession(s.id)}>{s.title || 'New chat'}</button>) : <span>No chats yet</span>;
+                })()}
+              </div>}
+            </>}
           </div>
         ))}
 
@@ -145,7 +212,7 @@ export function NetworkView({ detail, accounts, lastLine, thinking, active, onOp
           const model = modelOf(t);
           const from = originOf(t);
           return (
-            <div key={n.id} role="button" tabIndex={0} className={`node s-${t.status} o-${from} ${active === t.id ? 'sel' : ''}`} style={{ left: n.x, top: n.y, width: NODE_W, height: NODE_H }}
+            <div key={n.id} role="button" tabIndex={0} draggable={t.adhoc} onDragStart={e => { if (!t.adhoc) { e.preventDefault(); return; } e.dataTransfer.setData('text/plain', t.id); e.dataTransfer.effectAllowed = 'move'; setDragged(t.id); setHover(null); }} onDragEnd={() => { setDragged(null); setOverLane(null); }} className={`node s-${t.status} o-${from} ${active === t.id ? 'sel' : ''}`} style={{ left: n.x, top: n.y, width: NODE_W, height: NODE_H }}
               onClick={() => onOpen(t.id)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(t.id); } }}
               onMouseEnter={() => setHover(n)} onMouseLeave={() => setHover(h => (h?.id === n.id ? null : h))}>
               <div className="node-top">
@@ -222,7 +289,7 @@ export function NetworkView({ detail, accounts, lastLine, thinking, active, onOp
 
       <div className="net-tools">
         {g.hiddenLanes > 0 && !showFinished && <span className="tool-note num">{g.hiddenLanes} finished hidden</span>}
-        <button className="icon-btn" title={showFinished ? 'Hide finished features' : 'Show finished features'}
+        <button className="icon-btn" title={showFinished ? 'Hide finished lanes' : 'Show finished lanes'}
           onClick={() => { const v = !showFinished; setShowFinished(v); try { localStorage.setItem('plexus.net.finished', v ? '1' : '0'); } catch { /* ignore */ } }}>
           <Ic i={showFinished ? Eye : EyeOff} />
         </button>
@@ -236,6 +303,7 @@ export function NetworkView({ detail, accounts, lastLine, thinking, active, onOp
       <div className="net-legend">
         <span><Dot state="running" /> Running</span><span><Dot state="pending" /> Queued</span><span><Dot state="in_review" /> In review</span>
         <span><Dot state="done" /> Done</span><span><Dot state="blocked" /> Blocked</span><span><Dot state="failed" /> Failed</span>
+        <span><svg width="20" height="8" aria-hidden><path d="M0 4 H20" stroke="currentColor" strokeDasharray="6 4" /></svg> Follows</span>
       </div>
     </div>
   );

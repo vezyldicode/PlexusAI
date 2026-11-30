@@ -183,7 +183,7 @@ test('each coordinator instruction is said once', () => {
   // OUTPUT lists the actions, one per line.
   const out = buildCoordinatorSystem(p, role, true).split('# OUTPUT')[1].split('Action types:\n')[1];
   const lines = out.trim().split('\n');
-  assert.equal(lines.length, 17);
+  assert.equal(lines.length, 21);
   for (const l of lines) assert.equal(count(l, /\{"type":/), 1, l);
 });
 

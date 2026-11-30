@@ -1,11 +1,11 @@
-import type { Task } from '../types.ts';
+import type { Request, Task } from '../types.ts';
 
 /**
  * Lays the agent network out as lanes, left to right:
  *  - the coordinator (main agent) on the far left,
  *  - one "Pipeline" lane for the phase tasks (analyse → architect → plan → QA → evaluate),
  *  - one lane per feature: a root build task followed by its review / fix / integrate children,
- *  - one "From chat" lane, last, for the work asked for in the coordinator chat and the coordinator's own edits,
+ *  - one lane per Request, newest first, then a "From chat" lane for work without a Request,
  *    laid out as a grid because those tasks don't depend on each other.
  * Positions are deterministic so nodes don't jump around while Plexus runs.
  */
@@ -29,14 +29,19 @@ const CHAT_COLS = 2; // as wide as the pipeline lane
 export const originOf = (t: Task): 'plan' | 'chat' | 'coordinator' => (t.kind === 'coordinator' ? 'coordinator' : t.adhoc ? 'chat' : 'plan');
 
 export interface NodeBox { id: string; x: number; y: number; task: Task }
-export interface Edge { id: string; from: string; to: string; kind: 'assign' | 'parent' | 'dep' | 'flow'; live: boolean; d: string }
-export interface Lane { id: string; title: string; x: number; y: number; w: number; h: number; done: number; total: number; finished: boolean; running: number }
+export interface Edge { id: string; from: string; to: string; kind: 'assign' | 'parent' | 'dep' | 'flow' | 'follows'; live: boolean; d: string }
+export interface Lane { id: string; title: string; x: number; y: number; w: number; h: number; done: number; total: number; finished: boolean; running: number; requestId?: string; collapsed: boolean }
 export interface Graph { nodes: NodeBox[]; edges: Edge[]; lanes: Lane[]; coord: { x: number; y: number }; width: number; height: number; hiddenLanes: number }
 
 export const COORDINATOR = 'coordinator';
 
-export function layout(tasks: Task[], showFinished: boolean): Graph {
+/** Header controls occupy 80px; expanded blocks follow only the task columns. */
+export const requestLaneWidth = (collapsed: boolean, columns: number, titleWidth: number): number =>
+  collapsed ? Math.ceil(titleWidth) + 80 : (Math.max(1, columns) - 1) * COL + NODE_W;
+
+export function layout(tasks: Task[], showFinished: boolean, requests: Request[] = [], collapsedRequests: ReadonlyMap<string, boolean> = new Map(), measureTitle: (title: string) => number = title => [...title].length * 8): Graph {
   const byId = new Map(tasks.map(t => [t.id, t]));
+  const requestsById = new Map(requests.map(r => [r.id, r]));
   const rootOf = (t: Task): Task => {
     let cur = t;
     const seen = new Set<string>();
@@ -49,6 +54,15 @@ export function layout(tasks: Task[], showFinished: boolean): Graph {
     while (cur.parentId && byId.has(cur.parentId) && !seen.has(cur.id)) { seen.add(cur.id); cur = byId.get(cur.parentId)!; d++; }
     return d;
   };
+  const requestDepth = (t: Task): number => {
+    let d = 0, cur = t;
+    const seen = new Set<string>([t.id]);
+    while (true) {
+      const next = [cur.follows, cur.parentId].map(id => id && byId.get(id)).find(p => p && p.requestId === t.requestId && !seen.has(p.id));
+      if (!next) return d;
+      seen.add(next.id); cur = next; d++;
+    }
+  };
 
   // Group into lanes.
   const sorted = [...tasks].sort((a, b) => a.seq - b.seq);
@@ -59,14 +73,20 @@ export function layout(tasks: Task[], showFinished: boolean): Graph {
   const laneOrder: string[] = [];
   for (const t of sorted) {
     const r = rootOf(t);
-    const key = r.adhoc ? CHAT : PIPELINE_KINDS.has(r.kind) && !r.parentId ? 'pipeline' : r.id;
+    const key = t.requestId ? `request:${t.requestId}` : r.adhoc ? CHAT : PIPELINE_KINDS.has(r.kind) && !r.parentId ? 'pipeline' : r.id;
     laneOf.set(t.id, key);
     if (!laneTasks.has(key)) { laneTasks.set(key, []); laneOrder.push(key); }
     laneTasks.get(key)!.push(t);
   }
-  // Pipeline first, features in creation order, chat last.
-  const rank = (k: string) => (k === 'pipeline' ? 0 : k === CHAT ? 2 : 1);
-  laneOrder.sort((a, b) => rank(a) - rank(b));
+  // Keep a destination for clearing Requests even when all chat work is assigned.
+  const hasAssignedChat = sorted.some(t => t.adhoc && t.requestId);
+  if (!laneTasks.has(CHAT) && hasAssignedChat) {
+    laneTasks.set(CHAT, []);
+    laneOrder.push(CHAT);
+  }
+  // Pipeline first, features in creation order, then newest Requests and unassigned chat work.
+  const rank = (k: string) => (k === 'pipeline' ? 0 : k === CHAT ? 3 : k.startsWith('request:') ? 2 : 1);
+  laneOrder.sort((a, b) => rank(a) - rank(b) || (rank(a) === 2 ? (requestsById.get(b.slice(8))?.seq ?? 0) - (requestsById.get(a.slice(8))?.seq ?? 0) : 0));
 
   const nodes: NodeBox[] = [];
   const lanes: Lane[] = [];
@@ -77,19 +97,30 @@ export function layout(tasks: Task[], showFinished: boolean): Graph {
 
   for (const key of laneOrder) {
     const list = laneTasks.get(key)!;
+    const requestId = key.startsWith('request:') ? key.slice(8) : undefined;
+    const request = requestId ? requestsById.get(requestId) : undefined;
     const done = list.filter(t => FINISHED.has(t.status)).length;
-    const finished = key !== 'pipeline' && done === list.length;
+    const finished = list.length > 0 && key !== 'pipeline' && !(key === CHAT && hasAssignedChat) && (request?.status === 'closed' || done === list.length);
     if (finished && !showFinished) { hiddenLanes++; continue; }
+    const title = requestId ? `R${request?.seq ?? '?'} ${request?.title ?? requestId}` : key === 'pipeline' ? 'Pipeline' : key === CHAT ? 'From chat' : `T${list[0].seq} ${list[0].title}`;
+    const collapsed = !!requestId && (collapsedRequests.get(requestId) ?? finished);
+    if (collapsed) {
+      const w = requestLaneWidth(true, 0, measureTitle(title));
+      lanes.push({ id: key, requestId, title, x: LEFT, y, w, h: LANE_LABEL, done, total: list.length, finished, running: list.filter(t => t.status === 'running').length, collapsed });
+      maxX = Math.max(maxX, LEFT + w);
+      y += LANE_LABEL + LANE_GAP;
+      continue;
+    }
 
     const cols = new Map<number, Task[]>();
     // Chat lane: newest first, so recent work stays near the top.
     const ordered = key === CHAT ? [...list].reverse() : list;
     ordered.forEach((t, i) => {
-      const col = key === CHAT ? i % CHAT_COLS : key === 'pipeline' ? (pipeIndex.get(rootOf(t).id) ?? 0) + depthOf(t) : depthOf(t);
+      const col = key === CHAT ? i % CHAT_COLS : key === 'pipeline' ? (pipeIndex.get(rootOf(t).id) ?? 0) + depthOf(t) : requestId ? requestDepth(t) : depthOf(t);
       if (!cols.has(col)) cols.set(col, []);
       cols.get(col)!.push(t);
     });
-    const rows = Math.max(...[...cols.values()].map(c => c.length));
+    const rows = Math.max(1, ...[...cols.values()].map(c => c.length));
     const top = y + LANE_LABEL;
     for (const [col, ts] of cols) {
       ts.forEach((t, i) => {
@@ -98,13 +129,13 @@ export function layout(tasks: Task[], showFinished: boolean): Graph {
         maxX = Math.max(maxX, n.x + NODE_W);
       });
     }
-    const colCount = Math.max(...cols.keys()) + 1;
-    const root = list[0];
+    const colCount = Math.max(key === CHAT ? CHAT_COLS : 1, ...[...cols.keys()].map(c => c + 1));
     lanes.push({
-      id: key, title: key === 'pipeline' ? 'Pipeline' : key === CHAT ? 'From chat' : `T${root.seq} ${root.title}`,
-      x: LEFT, y, w: (colCount - 1) * COL + NODE_W, h: LANE_LABEL + (rows - 1) * ROW + NODE_H,
+      id: key, requestId, collapsed, title,
+      x: LEFT, y, w: requestId ? requestLaneWidth(false, colCount, 0) : (colCount - 1) * COL + NODE_W, h: LANE_LABEL + (rows - 1) * ROW + NODE_H,
       done, total: list.length, finished, running: list.filter(t => t.status === 'running').length,
     });
+    maxX = Math.max(maxX, LEFT + lanes[lanes.length - 1].w);
     y = top + (rows - 1) * ROW + NODE_H + LANE_GAP;
   }
 
@@ -138,6 +169,8 @@ export function layout(tasks: Task[], showFinished: boolean): Graph {
       if (laneOf.get(d) === 'pipeline' && laneOf.get(t.id) === 'pipeline') continue; // already drawn as flow
       add(d, t.id, 'dep');
     }
+    const follows = t.follows ?? t.laneFrom;
+    if (follows && follows !== t.parentId && !t.deps.includes(follows) && visible(follows)) add(follows, t.id, 'follows');
   }
   // Running agents report back to the coordinator; draw their edges last so the signal sits on top.
   edges.sort((a, b) => Number(a.live) - Number(b.live) || order(a.kind) - order(b.kind));
@@ -145,7 +178,7 @@ export function layout(tasks: Task[], showFinished: boolean): Graph {
   return { nodes, edges, lanes, coord, width: maxX, height, hiddenLanes };
 }
 
-const order = (k: Edge['kind']) => ({ dep: 0, assign: 1, flow: 2, parent: 3 })[k];
+const order = (k: Edge['kind']) => ({ dep: 0, assign: 1, flow: 2, follows: 3, parent: 4 })[k];
 
 function curve(x1: number, y1: number, x2: number, y2: number): string {
   if (x2 > x1 + 16) {

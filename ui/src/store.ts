@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Account, AcceptanceItemLike, ChatMessage, ChatStep, ChatSession, Project, ProjectUsage, Task, TaskModelInfo } from './types.ts';
-import { api, connectEvents, type PlexusEvent } from './api.ts';
+import type { Account, AcceptanceItemLike, ChatMessage, ChatStep, ChatSession, Project, ProjectUsage, Request, Task, TaskModelInfo } from './types.ts';
+import { api, connectEvents, projectRequests, type PlexusEvent } from './api.ts';
 import { parsePlan, planLine, type PlanItem } from './activity.tsx';
 
 /**
@@ -21,6 +21,7 @@ export function usePlexus(selectedId: string | null) {
   const [projects, setProjects] = useState<(Project & { counts: Record<string, number> })[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
+  const [requests, setRequests] = useState<Request[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [logs, setLogs] = useState<LogLine[]>([]);
   /** Latest output line per task, for the network hover card. */
@@ -60,6 +61,11 @@ export function usePlexus(selectedId: string | null) {
       if (sel.current === id) setDetail(d);
     }).catch(e => { if (!/no such project/.test(e.message)) setError(e.message); setDetail(null); });
   }, []);
+  const loadRequests = useCallback(() => {
+    const id = sel.current;
+    if (!id) { setRequests([]); return; }
+    projectRequests(id).then(list => { if (sel.current === id) setRequests(list); }).catch(e => setError(e.message));
+  }, []);
   const loadMessages = useCallback(() => {
     const id = sel.current;
     if (!id) { setMessages([]); return; }
@@ -90,11 +96,11 @@ export function usePlexus(selectedId: string | null) {
   const [loaded, setLoaded] = useState(false);
   useEffect(() => { void Promise.allSettled([loadProjects(), loadAccounts()]).then(() => setLoaded(true)); }, [loadProjects, loadAccounts]);
   useEffect(() => {
-    setLogs([]); setLastLine({}); setThinking({}); setSessions([]); setSessionIdState(null); setMessages([]);
-    loadDetail(); loadSessions();
+    setLogs([]); setLastLine({}); setThinking({}); setSessions([]); setSessionIdState(null); setMessages([]); setRequests([]);
+    loadDetail(); loadRequests(); loadSessions();
     if (selectedId) api<PlexusEvent[]>('GET', `/api/projects/${selectedId}/events?limit=150`).then(setActivity).catch(() => {});
     else setActivity([]);
-  }, [selectedId, loadDetail, loadSessions]);
+  }, [selectedId, loadDetail, loadRequests, loadSessions]);
   useEffect(() => { loadMessages(); }, [sessionId, loadMessages]);
 
   useEffect(() => connectEvents(e => {
@@ -139,14 +145,15 @@ export function usePlexus(selectedId: string | null) {
       return;
     }
     if (e.id) setActivity(a => [...a.slice(-300), e]);
+    if (e.type.startsWith('request.')) debounce('requests', loadRequests);
     if (e.type.startsWith('task.') || e.type.startsWith('project.') || e.type === 'memory.updated') { debounce('detail', loadDetail); debounce('projects', loadProjects, 800); }
-  }, ok => { setConnected(ok); if (ok) { loadAccounts(); loadProjects(); loadDetail(); loadSessions(); loadMessages(); } }), [loadAccounts, loadProjects, loadDetail, loadMessages, loadSessions]);
+  }, ok => { setConnected(ok); if (ok) { loadAccounts(); loadProjects(); loadDetail(); loadRequests(); loadSessions(); loadMessages(); } }), [loadAccounts, loadProjects, loadDetail, loadRequests, loadMessages, loadSessions]);
 
   // Clock tick so "x minutes ago" stays fresh.
   const [, setTick] = useState(0);
   useEffect(() => { const t = setInterval(() => setTick(x => x + 1), 5000); return () => clearInterval(t); }, []);
 
-  return { loaded, projects, accounts, detail, messages, sessions, sessionId, setSessionId, loadSessions, logs, lastLine, logTick, activity, connected, thinking, live, error, setError, loadProjects, loadAccounts, loadDetail, loadMessages };
+  return { loaded, projects, accounts, detail, requests, messages, sessions, sessionId, setSessionId, loadSessions, loadRequests, logs, lastLine, logTick, activity, connected, thinking, live, error, setError, loadProjects, loadAccounts, loadDetail, loadMessages };
 }
 
 export type Plexus = ReturnType<typeof usePlexus>;

@@ -149,7 +149,7 @@ export default function App() {
           <div className="project">
             <ProjectHeader s={s} detail={d} view={view} onView={setView} trailing={chatToggle} />
             <div className="view-body">
-              {view === 'network' && <NetworkView detail={d} accounts={s.accounts} lastLine={s.lastLine} thinking={Object.values(s.thinking)[0] ?? null} active={active} onOpen={open} onError={s.setError} reload={s.loadDetail} />}
+              {view === 'network' && <NetworkView detail={d} requests={s.requests} sessions={s.sessions} onSession={s.setSessionId} reloadSessions={s.loadSessions} accounts={s.accounts} lastLine={s.lastLine} thinking={Object.values(s.thinking)[0] ?? null} active={active} onOpen={open} onError={s.setError} reload={s.loadDetail} />}
               {view === 'tasks' && <TasksView detail={d} active={active} onOpen={open} onError={s.setError} reload={s.loadDetail} />}
               {view === 'activity' && <ActivityView logs={s.logs} activity={s.activity} detail={d} onOpen={open} />}
               {view === 'memory' && <MemoryView project={d.project} onError={s.setError} />}
@@ -167,7 +167,7 @@ export default function App() {
 
       {showChat && mode !== 'docked' && !peek && <div className="edge-peek" onMouseEnter={hoverIn} aria-hidden />}
       {showChat && (
-        <ChatPanel s={s} detail={d!} visible={chatVisible} mode={mode} tabs={tabs} active={active} onActivate={setActive} onClose={close}
+        <ChatPanel s={s} detail={d!} visible={chatVisible} mode={mode} tabs={tabs} active={active} onActivate={setActive} onOpen={open} onClose={close}
           onPin={() => { setPinned(true); setPeek(false); }} onUnpin={() => { setPinned(false); setPeek(false); }} onHide={() => setPeek(false)}
           onMouseEnter={mode !== 'docked' ? hoverIn : undefined} onMouseLeave={mode !== 'docked' ? hoverOut : undefined}
           resizer={<Resizer side="left" width={rw} min={RIGHT.min} max={RIGHT.max} onWidth={setRightW} onReset={() => setRightW(RIGHT.def)} label="Resize chat" />} />

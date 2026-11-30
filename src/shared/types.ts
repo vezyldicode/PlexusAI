@@ -148,6 +148,17 @@ export type TaskKind = 'ingest' | 'architect' | 'plan' | 'build' | 'fix' | 'revi
 /** `blocked`: the agent said it cannot go on without the user (an answer, a decision, a change of input); never retried by itself. */
 export type TaskStatus = 'pending' | 'running' | 'interrupted' | 'in_review' | 'done' | 'failed' | 'cancelled' | 'blocked';
 
+export interface Request {
+  id: string;
+  projectId: string;
+  seq: number;
+  title: string;
+  status: 'open' | 'closed';
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
 export interface Task {
   id: string;
   projectId: string;
@@ -159,6 +170,9 @@ export interface Task {
   status: TaskStatus;
   deps: string[];
   parentId: string | null;
+  requestId: string | null;
+  /** Previous task in this work, independent of agent conversation reuse. */
+  follows: string | null;
   branch: string | null;
   worktree: string | null;
   priority: number;
@@ -312,6 +326,7 @@ export interface ChatMessage {
 export interface ChatSession {
   id: string;
   projectId: string;
+  requestId: string | null;
   title: string;
   archived: boolean;
   unread: number;
@@ -428,13 +443,19 @@ export type AgentResult = z.infer<typeof AgentResultSchema>;
 
 // ---------------- Coordinator contract ----------------
 
+const requestWorkFields = { request: z.string().optional(), follows: z.string().optional() };
+
 export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('pause') }),
   z.object({ type: z.literal('resume') }),
   z.object({ type: z.literal('stop') }),
-  z.object({ type: z.literal('add_task'), title: z.string(), description: z.string().default(''), role: z.string().default('implementer'), depends_on: z.array(z.string()).default([]), priority: z.number().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('add_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), role: z.string().default('implementer'), depends_on: z.array(z.string()).default([]), priority: z.number().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
   // `fresh`: start a new agent even when the last single agent could continue (its conversation is small and recent).
-  z.object({ type: z.literal('solo_task'), title: z.string(), description: z.string().default(''), account: z.string().optional(), fresh: z.boolean().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('solo_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), account: z.string().optional(), fresh: z.boolean().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('close_request'), request: z.string() }),
+  z.object({ type: z.literal('reopen_request'), request: z.string() }),
+  z.object({ type: z.literal('move_task'), task_id: z.string(), request: z.string() }),
+  z.object({ type: z.literal('set_session_request'), request: z.string() }),
   z.object({ type: z.literal('cancel_task'), task_id: z.string() }),
   z.object({ type: z.literal('retry_task'), task_id: z.string() }),
   z.object({ type: z.literal('reprioritize'), task_id: z.string(), priority: z.number() }),
@@ -450,7 +471,7 @@ export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   // Remove directives whose text contains `match` (case-insensitive).
   z.object({ type: z.literal('remove_directive'), match: z.string() }),
   // Give more work to the agent that did `task_id`, in its own conversation and worktree (no fresh context).
-  z.object({ type: z.literal('continue_task'), task_id: z.string(), title: z.string().default(''), instructions: z.string(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('continue_task'), ...requestWorkFields, task_id: z.string(), title: z.string().default(''), instructions: z.string(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
   // A message for the agent of `task_id`: delivered at the start of its next run (a running task gets it when its turn ends).
   z.object({ type: z.literal('send_message'), task_id: z.string(), text: z.string(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
 ]);

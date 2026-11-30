@@ -18,7 +18,7 @@ import { join } from 'node:path';
 import type { Project } from '../shared/types.ts';
 import { appConfig } from './config.ts';
 import { ensure, paths } from './paths.ts';
-import { applyToCheckout, commitAll, ensureRepo, git, gitOk, mergeBranch, mergeDetached, mergeTrees, revParse, sameTree, snapshotCommit } from './util/git.ts';
+import { applyToCheckout, commitAll, ensureRepo, git, gitOk, mergeBranch, mergeDetached, mergeTrees, revParse, sameTree, snapshotCommit, type MergeResult } from './util/git.ts';
 
 export const autoCommit = () => appConfig().autoCommit;
 
@@ -149,7 +149,7 @@ export async function prepareProjectRepo(p: Project): Promise<{ mainBranch: stri
   return { mainBranch, notice: await absorbCheckout({ ...p, mainBranch }) };
 }
 
-export interface MergeOutcome { ok: boolean; conflict: boolean; detail: string; sync?: SyncResult }
+export interface MergeOutcome extends MergeResult { sync?: SyncResult }
 
 /** Merge a task (or coordinator) branch into the base, then deliver the result to the folder. Callers serialize merges. */
 export async function mergeIntoBase(p: Project, branch: string, message: string): Promise<MergeOutcome> {
@@ -163,7 +163,7 @@ export async function mergeIntoBase(p: Project, branch: string, message: string)
     return m;
   });
   if (!r.ok || !r.head) return r;
-  return { ok: r.ok, conflict: r.conflict, detail: r.detail, sync: await reconcile(p) };
+  return { ...r, sync: await reconcile(p) };
 }
 
 /** Commits on `rev` since `since` (ISO time), for "did anything change" checks. */
