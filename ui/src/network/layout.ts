@@ -155,6 +155,17 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     edges.push({ id: `${kind}:${from}>${to}`, from, to, kind, live, d: curve(a.x + a.w, a.y + a.h / 2, b.x, b.y + NODE_H / 2) });
   };
   const visible = (id: string) => pos.has(id);
+  const preds = (t: Task) => [...new Set([t.parentId, ...t.follows, ...t.deps])].filter((id): id is string => !!id && id !== t.id && visible(id));
+  /** Whether `target` is an earlier task of `from`, directly or through a chain of visible tasks. */
+  const reaches = (from: string, target: string, seen = new Set<string>()): boolean => {
+    if (from === target) return true;
+    if (seen.has(from)) return false;
+    seen.add(from);
+    const t = byId.get(from);
+    return !!t && preds(t).some(p => reaches(p, target, seen));
+  };
+  // A link the chain already implies (T43→T47 when T47 builds on T46, which builds on T45 → T43) would run under the cards.
+  const implied = (t: Task, from: string) => preds(t).some(p => p !== from && reaches(p, from));
   let prevPipe: string | null = null;
   for (const t of pipelineRoots) {
     if (!visible(t.id)) continue;
@@ -168,12 +179,12 @@ export function layout(tasks: Task[], showFinished: boolean, requests: Request[]
     // Chat work has one coordinator entry per chain, even when its predecessor is hidden.
     else if (laneOf.get(t.id) !== 'pipeline' && (originOf(t) === 'plan' || !hasPredecessor)) add(COORDINATOR, t.id, 'assign');
     for (const d of t.deps) {
-      if (!visible(d)) continue;
+      if (!visible(d) || implied(t, d)) continue;
       if (laneOf.get(d) === 'pipeline' && laneOf.get(t.id) === 'pipeline') continue; // already drawn as flow
       add(d, t.id, 'dep');
     }
-    // One "builds on" edge per earlier task; a parent or dependency edge already says more.
-    for (const f of new Set(t.follows)) if (f !== t.id && f !== t.parentId && !t.deps.includes(f) && visible(f)) add(f, t.id, 'follows');
+    // One "builds on" edge per earlier task the chain doesn't already imply; a parent or dependency edge already says more.
+    for (const f of new Set(t.follows)) if (f !== t.id && f !== t.parentId && !t.deps.includes(f) && visible(f) && !implied(t, f)) add(f, t.id, 'follows');
   }
   // Running agents report back to the coordinator; draw their edges last so the signal sits on top.
   edges.sort((a, b) => Number(a.live) - Number(b.live) || order(a.kind) - order(b.kind));

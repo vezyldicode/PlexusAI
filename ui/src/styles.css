@@ -5,7 +5,6 @@
   --ink-rgb: 237, 237, 237;
   --accent-rgb: 95, 207, 168;
   --warn-rgb: 214, 162, 74;
-  --link-rgb: 160, 140, 235;
   --bad-rgb: 229, 72, 77;
   --primary-hover: #ffffff;
   --highlight: rgba(255, 255, 255, 0.04);
@@ -57,7 +56,6 @@
   --accent-rgb: 23, 109, 79;
   --accent: #176d4f;
   --warn-rgb: 132, 88, 18;
-  --link-rgb: 98, 70, 180;
   --warn: #845812;
   --bad-rgb: 179, 41, 47;
   --bad: #b3292f;
@@ -295,15 +293,9 @@ body.resizing .net { pointer-events: none; }
 .lane-drop.target { border-color: var(--accent); background: rgba(var(--accent-rgb), 0.08); }
 .lane-title.target .lane-name { color: var(--accent); }
 .edge path { fill: none; stroke: rgba(var(--ink-rgb), 0.16); stroke-width: 1.25; transition: stroke var(--fast) var(--ease); }
-/* Line colour says what the link means; a running task shows only on its card and the moving signal. */
-.edge.e-dep path { stroke: rgba(var(--ink-rgb), 0.3); marker-end: url(#arrow-dep); }
+/* Every link is the same plain line; coordinator assignments are fainter. A running task shows only on its card and the moving signal. */
 .edge.e-assign path { stroke: rgba(var(--ink-rgb), 0.1); }
-.edge.e-follows path { stroke: rgba(var(--link-rgb), 0.6); stroke-width: 1.5; stroke-dasharray: 6 4; marker-end: url(#arrow-follows); }
 .edge.sel path { stroke: rgba(var(--ink-rgb), 0.45); }
-.edge.e-dep.sel path { stroke: rgba(var(--ink-rgb), 0.6); }
-.edge.e-follows.sel path { stroke: rgb(var(--link-rgb)); }
-.arrow-dep { fill: rgba(var(--ink-rgb), 0.45); }
-.arrow-follows { fill: rgb(var(--link-rgb)); }
 .signal { fill: var(--accent); }
 
 .lane-title { position: absolute; display: flex; align-items: center; gap: 8px; height: 24px; font-size: 12px; white-space: nowrap; cursor: default; }
@@ -397,9 +389,6 @@ body.resizing .net { pointer-events: none; }
 .tool-sep { width: 1px; height: 16px; background: var(--line-strong); margin: 0 4px; }
 .net-legend { position: absolute; left: 24px; bottom: 16px; display: flex; gap: 16px; font-size: 12px; color: var(--muted); pointer-events: none; }
 .net-legend span { display: inline-flex; align-items: center; gap: 8px; }
-.lg-dep, .lg-follows { fill: none; stroke-width: 1.5; }
-.lg-dep { stroke: rgba(var(--ink-rgb), 0.45); }
-.lg-follows { stroke: rgb(var(--link-rgb)); stroke-dasharray: 4 3; }
 .net-hint { position: absolute; left: 50%; top: 50%; transform: translate(-50%, 48px); color: var(--muted); font-size: 13px; pointer-events: none; }
 
 /* ---------------------------------------------------------------- chat panel */

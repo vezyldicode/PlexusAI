@@ -37,11 +37,28 @@ test('From chat remains an empty drop destination when all chat tasks have Reque
 });
 
 test('follows draws one edge per earlier task; reusing a conversation (laneFrom) draws none', () => {
-  const tasks = [task(18), task(19, { follows: ['p-T18'] }), task(20, { laneFrom: 'p-T19' }), task(21, { follows: ['p-T18', 'p-T19', 'p-T18'] })];
+  const tasks = [task(18), task(19, { follows: ['p-T18'] }), task(20, { laneFrom: 'p-T19' }), task(21, { follows: ['p-T18', 'p-T20', 'p-T18'] })];
   const graph = layout(tasks, true);
   const edges = graph.edges.filter(e => e.kind === 'follows');
-  assert.deepEqual(edges.map(e => [e.from, e.to]), [['p-T18', 'p-T19'], ['p-T18', 'p-T21'], ['p-T19', 'p-T21']]);
+  assert.deepEqual(edges.map(e => [e.from, e.to]), [['p-T18', 'p-T19'], ['p-T18', 'p-T21'], ['p-T20', 'p-T21']]);
   assert.ok(graph.edges.some(e => e.kind === 'assign' && e.to === 'p-T20'), 'a lane continuation without follows is a chain root');
+});
+
+test('links the chain already implies are not drawn, so no edge runs under the cards', () => {
+  const tasks = [
+    task(43, { requestId: 'r1' }),
+    task(45, { requestId: 'r1', follows: ['p-T43'] }),
+    task(46, { requestId: 'r1', follows: ['p-T43', 'p-T45'] }),
+    task(47, { requestId: 'r1', follows: ['p-T43', 'p-T45', 'p-T46'], deps: ['p-T45'] }),
+    task(48, { requestId: 'r1', parentId: 'p-T47', follows: ['p-T43'] }),
+    task(49, { requestId: 'r1', follows: ['p-T50'] }),
+    task(50, { requestId: 'r1', follows: ['p-T49'] }),
+  ];
+  const graph = layout(tasks, true, [request(1)]);
+  assert.deepEqual(graph.edges.filter(e => e.kind !== 'assign').map(e => [e.kind, e.from, e.to]).sort(), [
+    ['follows', 'p-T43', 'p-T45'], ['follows', 'p-T45', 'p-T46'], ['follows', 'p-T46', 'p-T47'],
+    ['follows', 'p-T49', 'p-T50'], ['follows', 'p-T50', 'p-T49'], ['parent', 'p-T47', 'p-T48'],
+  ], 'only adjacent links remain, and a cycle still terminates');
 });
 
 test('coordinator connects only to chat chain roots, including finished and independent roots', () => {
