@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import type { Project } from '../shared/types.ts';
 import { appConfig } from './config.ts';
 import { ensure, paths } from './paths.ts';
+import { untrackIgnored } from './worktree-setup.ts';
 import { applyToCheckout, commitAll, ensureRepo, git, gitOk, mergeBranch, mergeDetached, mergeTrees, revParse, sameTree, snapshotCommit, type MergeResult } from './util/git.ts';
 
 export const autoCommit = () => appConfig().autoCommit;
@@ -149,18 +150,30 @@ export async function prepareProjectRepo(p: Project): Promise<{ mainBranch: stri
   return { mainBranch, notice: await absorbCheckout({ ...p, mainBranch }) };
 }
 
-export interface MergeOutcome extends MergeResult { sync?: SyncResult }
+export interface MergeOutcome extends MergeResult {
+  sync?: SyncResult;
+  /** Files the project ignores that the branch had committed: taken out of it before the merge. */
+  untracked?: string[];
+}
 
-/** Merge a task (or coordinator) branch into the base, then deliver the result to the folder. Callers serialize merges. */
+/**
+ * Merge a task (or coordinator) branch into the base, then deliver the result to the folder. Callers serialize merges.
+ * Every merge passes here, so this is where files the project ignores are kept out of git: whatever path a branch takes
+ * (task, coordinator, integrator), they never reach the user's branch or Plexus's base.
+ */
 export async function mergeIntoBase(p: Project, branch: string, message: string): Promise<MergeOutcome> {
-  if (autoCommit()) return mergeBranch(p.path, p.mainBranch, branch, message);
+  if (autoCommit()) {
+    const untracked = await untrackIgnored(p.path, branch, p.mainBranch);
+    return { ...await mergeBranch(p.path, p.mainBranch, branch, message), untracked };
+  }
   const r = await serialized(p, async (): Promise<MergeOutcome & { head?: string }> => {
     if (!await revParse(p.path, hiddenRef(p))) await reconcileNow(p);
     const before = await revParse(p.path, hiddenRef(p));
     if (!before) return { ok: false, conflict: false, detail: 'Plexus could not create its base for this project.' };
+    const untracked = await untrackIgnored(p.path, branch, before);
     const m = await mergeDetached(p.path, integrationWorktree(p), before, branch, message);
     if (m.ok && m.head) await gitOk(p.path, 'update-ref', hiddenRef(p), m.head, before);
-    return m;
+    return { ...m, untracked };
   });
   if (!r.ok || !r.head) return r;
   return { ...r, sync: await reconcile(p) };

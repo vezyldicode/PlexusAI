@@ -22,6 +22,10 @@ import { addTiming } from './adapters/timing.ts';
 import { forkClaudeConversation } from './adapters/claude-fork.ts';
 import { taskMcp } from './mcp/spec.ts';
 import { runFiles, taskAttachmentRefs } from './attachments.ts';
+import { ignoredPolicy, setupWorktree } from './worktree-setup.ts';
+
+/** What Plexus copied and installed into the worktree before the agent started. */
+export const SETUP_LOG = `${TASK_DIR}/setup.log`;
 
 /**
  * Resume a CLI conversation only while that is cheaper than a fresh start with the hand-off notes: every later call
@@ -137,6 +141,8 @@ export async function prepareWorktree(p: Project, t: Task): Promise<string> {
     if (!t.worktree) updateTask(t.id, { worktree: wt }, true);
   }
   mkdirSync(join(wt, TASK_DIR), { recursive: true });
+  // Ignored files the project needs (.env, keys, local config) and installed dependencies: git does not bring them.
+  await setupWorktree(p.path, wt, join(wt, SETUP_LOG), { ignored: ignoredPolicy(p.settings) });
   const brief = `# ${shortId(t)}: ${t.title}\n\n${t.description}\n`;
   writeFileSync(join(wt, TASK_DIR, 'brief.md'), brief);
   if (!existsSync(join(wt, PROGRESS_FILE))) writeFileSync(join(wt, PROGRESS_FILE), '');
@@ -230,7 +236,7 @@ export async function runAttempt(p: Project, task: Task, account: Account): Prom
     if (task.adhoc && p.phase === 'new') p = await prepareRepo(p); // a chat request before the project was ever started
     wt = await prepareWorktree(p, task);
     task = getTask(task.id)!;
-    const skills = materializeSkills(wt, role.skills);
+    const skills = materializeSkills(wt, [...new Set([...role.skills, ...task.skills])], task.skills);
     const progress = readFileSync(join(wt, PROGRESS_FILE), 'utf8');
     rmSync(join(wt, RESULT_FILE), { force: true });
     writeFileSync(join(wt, CONTRACT_FILE), contractText(task));

@@ -17,6 +17,11 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
 }
 
 export const projectRequests = (projectId: string) => api<Request[]>('GET', `/api/projects/${projectId}/requests`);
+export interface ChatCommandInput { name: string; args?: string }
+export interface ChatCommand { name: string; kind: 'ui' | 'control' | 'context' | 'skill' | 'template'; description: string; argHint: string; args?: 'task' | 'request' | 'text' }
+export const chatCommands = (project: string, scope: 'coordinator' | 'agent' = 'coordinator') => api<ChatCommand[]>('GET', `/api/chat-commands?scope=${scope}&project=${encodeURIComponent(project)}`);
+export const sendChatCommand = (projectId: string, sessionId: string, command: ChatCommandInput, text = '') => api('POST', `/api/projects/${projectId}/messages`, { sessionId, text, command });
+export const sendAgentCommand = (taskId: string, command: ChatCommandInput, text = '') => api('POST', `/api/tasks/${taskId}/message`, { text, command });
 export const requestReviews = (id: string) => api<RequestReview[]>('GET', `/api/requests/${id}/reviews`);
 export const verifyRequest = (id: string) => api<Request>('POST', `/api/requests/${id}/verify`);
 export const markRequestDone = (id: string) => api<Request>('POST', `/api/requests/${id}/done`);

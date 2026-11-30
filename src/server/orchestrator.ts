@@ -19,6 +19,7 @@ import { baseRef, commitsSince, conflictNotice, FOLDER_SYNC_BRANCH, mergeIntoBas
 import { CONTEXT_DIR } from './context.ts';
 import { branchFiles, inferFollows, mergeHistory } from './follows.ts';
 import { running, runAttempt, writesCode, type AttemptOutcome } from './worker.ts';
+import { ignoredPolicy, syncIgnoredBack, untrackIgnored } from './worktree-setup.ts';
 import { appConfig } from './config.ts';
 import { attachmentNote, copyTaskAttachments, validateTaskAttachments } from './attachments.ts';
 import { createPlannedTasks, finishLead, leadHolds, refreshLeads, resumeLead } from './request-lead.ts';
@@ -344,6 +345,7 @@ export class Orchestrator {
    * notice and integrator task (folderConflict); a write that raced with the user's typing is retried by itself.
    */
   private reportSync(p: Project, r: MergeOutcome, t?: Task) {
+    this.reportUntracked(p, r.untracked, t);
     if (r.ok && r.droppedPaths?.length) postMessage(p.id, 'system', `Dropped local Plexus paths from merge: ${r.droppedPaths.join(', ')}`, { taskId: t?.id });
     if (r.ok && r.sync && !r.sync.ok && r.sync.busy) bus.emitEvent('checkout.busy', p.id, { task: t?.id ?? null, files: r.sync.conflicts.slice(0, 20) });
   }
@@ -812,11 +814,42 @@ export class Orchestrator {
     }
   }
 
+  /**
+   * Files the project ignores never travel through git, even when the agent forced them in. Taken out before review so
+   * the reviewer sees the real change; mergeIntoBase checks again on every merge.
+   */
+  private async keepIgnoredOutOfGit(p: Project, t: Task) {
+    if (!t.branch) return;
+    const out = await untrackIgnored(p.path, t.branch, baseRef(p)).catch(() => [] as string[]);
+    this.reportUntracked(p, out, t);
+  }
+
+  private reportUntracked(p: Project, files: string[] | undefined, t?: Task) {
+    if (!files?.length) return;
+    postMessage(p.id, 'system', `${t ? shortId(t) : 'The coordinator'} committed files the project ignores; Plexus took them out of git before merging (they reach the folder outside git): ${files.slice(0, 20).join(', ')}`, { taskId: t?.id });
+  }
+
+  /** The ignored files the agent changed (.env, local config) go back into the project folder, outside git. */
+  private async deliverIgnored(p: Project, t: Task) {
+    if (!t.worktree || !existsSync(t.worktree)) return;
+    try {
+      const r = await syncIgnoredBack(p.path, t.worktree, ignoredPolicy(p.settings));
+      const changed = [...r.written, ...r.deleted.map(f => `${f} (deleted)`)];
+      if (changed.length) postMessage(p.id, 'system', `${shortId(t)} updated files outside git in the project folder: ${changed.slice(0, 20).join(', ')}`, { taskId: t.id });
+      if (r.conflicts.length) postMessage(p.id, 'system', `${shortId(t)} changed files outside git that you also changed in the project folder; yours were kept: ${r.conflicts.slice(0, 20).join(', ')}`, { taskId: t.id, level: 'attention' });
+      if (r.refused.length) postMessage(p.id, 'system', `${shortId(t)} listed new files outside git that were not copied to the project folder (not ignored there, missing, outside the worktree or not allowed by the project setting): ${r.refused.slice(0, 20).join(', ')}`, { taskId: t.id });
+    } catch (e) {
+      bus.emitEvent('orchestrator.error', p.id, { task: t.id, message: `copying ignored files back: ${(e as Error).message}` });
+    }
+  }
+
   /** Code task finished: send to review or merge. */
   private async integrate(p: Project, t: Task) {
+    await this.keepIgnoredOutOfGit(p, t);
     const hasCommits = t.branch ? await hasCommitsAhead(p.path, t.branch, baseRef(p)) : false;
     if (!hasCommits) {
       setStatus(t.id, 'done');
+      await this.deliverIgnored(p, t); // a task may change only files git ignores (.env, local config)
       if (t.worktree) await removeWorktree(p.path, t.worktree).catch(() => {});
       // Nothing to merge (a read-only task, or its work is already in the base): the branch would only be left behind.
       if (t.branch) await this.dropBranch(p, t.branch);
@@ -887,6 +920,7 @@ export class Orchestrator {
       if (links) updateTask(t.id, { follows: links }, true);
       setStatus(t.id, 'done');
       this.markChainDone(t);
+      await this.deliverIgnored(p, t);
       if (t.worktree) await removeWorktree(p.path, t.worktree).catch(() => {});
       await git(p.path, 'branch', '-D', t.branch);
       bus.emitEvent('task.merged', p.id, { id: t.id, seq: t.seq, title: t.title, branch: t.branch });
@@ -954,7 +988,7 @@ export class Orchestrator {
     for (const f of r.follow_up_tasks) {
       if (budget-- <= 0) { postMessage(p.id, 'system', `Task budget reached; follow-up "${f.title}" not created.`); break; }
       const role = f.role || 'implementer';
-      createTask(p.id, { title: f.title, description: f.description, role, kind: role === 'implementer' ? 'build' : 'custom', acceptance: f.acceptance, acIds: f.ac_ids, priority: f.priority ?? 60, parentId: null, paths: f.paths, originSessionId: t.originSessionId });
+      createTask(p.id, { title: f.title, description: f.description, role, kind: role === 'implementer' ? 'build' : 'custom', acceptance: f.acceptance, acIds: f.ac_ids, priority: f.priority ?? 60, parentId: null, paths: f.paths, originSessionId: t.originSessionId, skills: t.skills });
     }
   }
 

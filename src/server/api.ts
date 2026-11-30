@@ -37,6 +37,8 @@ import { chooseFolder } from './folder-picker.ts';
 import { deleteUpload, messageAttachments, resolveUploads, saveUpload } from './attachments.ts';
 import type { Readable } from 'node:stream';
 import { completeOnboarding, loginStatus, onboardingState, openInstall, setupChecks, INSTALL_COMMANDS, type InstallTool } from './setup.ts';
+import { listChatCommands, resolveChatCommand, dispatchChatCommand } from './chat-commands.ts';
+import { requiredSkillPrompt } from './skills.ts';
 
 /** The prompt section at the head of a run log (written by the worker before the "# output" marker). */
 function promptOf(path: string, maxBytes = 400_000): string {
@@ -307,6 +309,11 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   });
 
   // ---- chat
+  app.get('/api/chat-commands', async req => {
+    const q = req.query as any;
+    if (!['coordinator', 'agent'].includes(q.scope)) throw new Error('scope must be coordinator or agent');
+    return listChatCommands(String(q.project ?? ''), q.scope);
+  });
   // Messages of the whole project, or of one chat session (?session=<id>).
   app.get('/api/projects/:id/messages', async req => listMessages(id(req), 300, (req.query as any)?.session || null));
   app.get('/api/projects/:id/chat-sessions', async req => { mustProject(id(req)); return listSessions(id(req), ['1', 'true'].includes(String((req.query as any)?.archived ?? ''))); });
@@ -370,8 +377,12 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
     const sid = body(req).sessionId ? String(body(req).sessionId) : defaultSession(id(req)).id;
     if (mustSession(sid).projectId !== id(req)) throw new Error('chat session belongs to another project');
     const files = resolveUploads(sid, body(req).attachments);
-    if (!text && !files.length) throw new Error('empty message');
-    void handleChat(id(req), text, sid, files).catch(e => bus.emitEvent('orchestrator.error', id(req), { message: `chat: ${e?.message ?? e}` }));
+    if (!text && !files.length && !body(req).command) throw new Error('empty message');
+    if (body(req).command) resolveChatCommand(id(req), 'coordinator', body(req).command);
+    void handleChat(id(req), text, sid, files, body(req).command).catch(e => {
+      postMessage(id(req), 'system', `Chat failed: ${e?.message ?? e}`, null, sid);
+      bus.emitEvent('orchestrator.error', id(req), { message: `chat: ${e?.message ?? e}` });
+    });
     return reply.code(202).send({ ok: true });
   });
   // A message's attachment. Only real raster images are shown inline; anything else (HTML, SVG, PDF...) is a download,
@@ -458,8 +469,29 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   });
   app.post('/api/tasks/:id/cancel', async req => { orchestrator.cancelTask(id(req)); return getTask(id(req)); });
   app.post('/api/tasks/:id/retry', async req => { orchestrator.retryTask(id(req)); return getTask(id(req)); });
-  app.post('/api/tasks/:id/message', async req => orchestrator.sendMessage(id(req), String(body(req).text ?? '')));
-  app.post('/api/tasks/:id/continue', async req => orchestrator.continueTask(id(req), String(body(req).instructions ?? ''), String(body(req).title ?? ''), body(req).sessionId, true));
+  const agentMessage = async (req: FastifyRequest, continuation: boolean) => {
+    const t = getTask(id(req));
+    if (!t) throw new Error('no such task');
+    const b = body(req);
+    const sid = b.sessionId ?? t.originSessionId ?? defaultSession(t.projectId).id;
+    if (mustSession(sid).projectId !== t.projectId) throw new Error('chat session belongs to another project');
+    const resolved = b.command ? resolveChatCommand(t.projectId, 'agent', b.command) : null;
+    let text = String(continuation ? b.instructions ?? '' : b.text ?? '');
+    if (resolved) {
+      postMessage(t.projectId, 'user', text || `/${resolved.command.name} ${resolved.command.args}`.trim(), { command: resolved.command, taskId: t.id }, sid);
+      if (await dispatchChatCommand(t.projectId, sid, resolved, t.id)) return getTask(t.id);
+      text = resolved.text;
+      if (resolved.skills.length) {
+        const prompt = requiredSkillPrompt(resolved.skills);
+        updateTask(t.id, { skills: [...new Set([...(t.skills ?? []), ...resolved.skills])] });
+        text = `${prompt}\n\n${text}`;
+        continuation = true;
+      }
+    }
+    return continuation ? orchestrator.continueTask(t.id, text, String(b.title ?? ''), sid, true) : orchestrator.sendMessage(t.id, text);
+  };
+  app.post('/api/tasks/:id/message', async req => agentMessage(req, false));
+  app.post('/api/tasks/:id/continue', async req => agentMessage(req, true));
 
   // ---- roles
   app.get('/api/roles', async () => listRoles());

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowUp, Check, ChevronDown, ChevronRight, Download, FileText, Paperclip, PanelRightClose, PanelRightOpen, Pencil, Plus, RotateCcw, Square, Trash2, X, type LucideIcon } from 'lucide-react';
-import { api, clock, timeAgo, token } from '../api.ts';
+import { api, clock, timeAgo, token, sendChatCommand, sendAgentCommand } from '../api.ts';
 import type { LiveActivity, ProjectDetail, Plexus } from '../store.ts';
 import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project, Provider, Role, RunTiming, Task, TaskModelInfo, TokenUsage } from '../types.ts';
 import { ContextMenu, Dot, Ic, label, Tokens, UsageBreakdown, fmtTokens } from '../ui.tsx';
@@ -10,6 +10,8 @@ import { groupEvents, parsePlan, PlanCard, ToolGroup } from '../activity.tsx';
 import { effortsFor, shownModel, useModels } from '../models.tsx';
 import { ModelEffort, modelLabel } from '../settings.tsx';
 import { Markdown, plain } from '../markdown.tsx';
+import { useMarkdownComposer } from './MarkdownComposer.tsx';
+import { SlashMenu, useSlashMenu } from './SlashMenu.tsx';
 
 interface Props {
   s: Plexus;
@@ -49,11 +51,11 @@ export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, 
           {mode === 'overlay' && <button className="icon-btn" title="Close chat" aria-label="Close chat" onClick={() => { s.leaveSession(); onHide(); }}><Ic i={X} /></button>}
         </>} />
       {onCoordinator
-        ? <CoordinatorChat key={s.sessionId ?? ''} project={detail.project} accounts={s.accounts} sessionId={s.sessionId} messages={s.messages} thinking={s.sessionId ? s.thinking[s.sessionId] ?? null : null}
+        ? <CoordinatorChat key={s.sessionId ?? ''} project={detail.project} accounts={s.accounts} sessionId={s.sessionId} messages={s.messages} s={s} tasks={detail.tasks} thinking={s.sessionId ? s.thinking[s.sessionId] ?? null : null}
             live={s.sessionId ? s.live[s.sessionId] ?? null : null} onError={s.setError} reload={s.loadDetail} />
         : byId.get(active)!.kind === 'coordinator'
           ? <CoordinatorRecord key={active} task={byId.get(active)!} />
-          : <AgentChat key={active} task={byId.get(active)!} info={detail.models?.[active]} accounts={s.accounts} logTick={s.logTick} onError={s.setError} reload={s.loadDetail} />}
+          : <AgentChat key={active} task={byId.get(active)!} info={detail.models?.[active]} accounts={s.accounts} logTick={s.logTick} s={s} tasks={detail.tasks} onActivate={onActivate} onError={s.setError} reload={s.loadDetail} />}
     </aside>
   );
 }
@@ -381,7 +383,7 @@ function Elapsed({ since }: { since: number }) {
   return <span className="num">{s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`}</span>;
 }
 
-function CoordinatorChat({ project, accounts, sessionId, messages, thinking, live, onError, reload }: { project: Project; accounts: Account[]; sessionId: string | null; messages: ChatMessage[]; thinking: string | null; live: LiveActivity | null; onError: (e: string) => void; reload: () => void }) {
+function CoordinatorChat({ project, accounts, sessionId, messages, s, tasks, thinking, live, onError, reload }: { project: Project; accounts: Account[]; sessionId: string | null; messages: ChatMessage[]; s: Plexus; tasks: Task[]; thinking: string | null; live: LiveActivity | null; onError: (e: string) => void; reload: () => void }) {
   const [text, setText] = useDraft(sessionId);
   const box = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -390,20 +392,30 @@ function CoordinatorChat({ project, accounts, sessionId, messages, thinking, liv
   const closePicker = useCallback(() => setPicking(false), []);
   const opts = useCoordinatorOptions(project, accounts, sessionId, onError, reload, messages.length);
   const follow = useFollow(`${messages.length}:${thinking}:${live?.steps.length}`, sessionId);
+  const slash = useSlashMenu(project.id, 'coordinator', text, setText, box, [...tasks.map(t => ({ id: `T${t.seq}`, label: t.title, kind: 'task' as const })), ...s.requests.map(r => ({ id: `R${r.seq}`, label: r.title, kind: 'request' as const }))]);
   // The checklist of the turn in progress, else of the last answer to your last message.
   const lastUser = messages.findLastIndex(m => m.author === 'user');
   const answered = messages.slice(lastUser + 1).find(m => m.author === 'coordinator')?.meta?.activity as ChatActivity | undefined;
   const plan = thinking ? live?.plan ?? null : answered?.plan ?? null;
   const send = async () => {
+    const chip = slash.chip;
     const t = text.trim();
-    if ((!t && !uploads.items.length) || uploads.busy) return;
+    if ((!t && !uploads.items.length && !chip) || uploads.busy || (chip && chip.kind !== 'ui' && !sessionId)) return;
+    if (chip && uploads.items.length) { onError('Send attached files as a regular message.'); return; }
     try {
       follow.toEnd();
-      await api('POST', `/api/projects/${project.id}/messages`, { text: t, sessionId, attachments: uploads.ids });
-      setText(''); uploads.sent();
+      if (chip?.kind === 'ui') {
+        if (chip.name === 'new') { const c = await s.createSession(); s.setSessionId(c.id); }
+        if (chip.name === 'model') setPicking(true);
+        if (chip.name === 'attach') fileInput.current?.click();
+        if (chip.name === 'help') slash.showHelp();
+      } else if (chip) await sendChatCommand(project.id, sessionId!, { name: chip.name, args: t }, t);
+      else await api('POST', `/api/projects/${project.id}/messages`, { text: t, sessionId, attachments: uploads.ids });
+      setText(''); slash.setChip(null); if (!chip) uploads.sent();
     }
     catch (e: any) { onError(e.message); }
   };
+  const composer = useMarkdownComposer(box, setText, () => { void send(); }, slash.onKeyDown);
   const decide = (id: number, approve: boolean) => api('POST', `/api/messages/${id}/proposal`, { approve }).catch(e => onError(e.message));
   return (
     <div className="chat">
@@ -415,18 +427,19 @@ function CoordinatorChat({ project, accounts, sessionId, messages, thinking, liv
           // Your message, and under it the prompt Plexus turned it into (when that turn's log exists).
           if (m.author === 'user' && typeof m.meta?.promptChars === 'number') return (
             <div key={m.id} className="ask">
-              <div className="msg m-user">{m.text && <div className="msg-text">{m.text}</div>}<MessageAttachments message={m} /></div>
+              <div className="msg m-user">{!!m.meta?.command && <span className="message-command">/{(m.meta.command as { name: string }).name}</span>}{m.text && <Markdown className="msg-text" text={m.text} />}<MessageAttachments message={m} /></div>
               <PromptToggle url={`/api/messages/${m.id}/prompt`} chars={m.meta.promptChars as number} note={m.meta.promptResumed ? 'resumed' : 'new conversation'} />
             </div>
           );
+          if (m.meta?.kind === 'summary') return <div key={m.id} className="chat-summary">Đã tóm tắt{typeof m.meta.tokensBefore === 'number' && typeof m.meta.tokensAfter === 'number' ? ` · ${fmtTokens(m.meta.tokensBefore)} → ${fmtTokens(m.meta.tokensAfter)} tokens` : ''}</div>;
           return (
             <div key={m.id} className={`msg m-${m.author} ${level}`}>
-              <div className="msg-head"><span className="msg-who">{AUTHOR[m.author]}</span><span className="msg-meta num">{clock(m.createdAt)}{m.meta?.account ? ` · ${m.meta.account}` : ''}{m.meta?.model ? ` · ${m.meta.model}` : ''}{m.meta?.tokens ? <> · <Tokens u={m.meta.tokens as TokenUsage} unit /></> : null}</span></div>
+              <div className="msg-head"><span className="msg-who">{AUTHOR[m.author]}</span>{!!m.meta?.command && <span className="message-command">/{(m.meta.command as { name: string }).name}</span>}<span className="msg-meta num">{clock(m.createdAt)}{m.meta?.account ? ` · ${m.meta.account}` : ''}{m.meta?.model ? ` · ${m.meta.model}` : ''}{m.meta?.tokens ? <> · <Tokens u={m.meta.tokens as TokenUsage} unit /></> : null}</span></div>
               {(() => {
                 const a = m.meta?.activity as ChatActivity | undefined;
                 return a?.steps?.length ? <Steps steps={a.steps} /> : a?.tools.length ? <ToolGroup lines={toolLines(a.tools)} /> : null;
               })()}
-              {m.author === 'coordinator' || m.author === 'agent' ? <Markdown className="msg-text" text={m.text} /> : <div className="msg-text">{m.text}</div>}
+              {m.author === 'coordinator' || m.author === 'agent' || m.author === 'user' ? <Markdown className="msg-text" text={m.text} /> : <div className="msg-text">{m.text}</div>}
               {m.author === 'user' && <MessageAttachments message={m} />}
               {Array.isArray(m.meta?.applied) && (m.meta!.applied as string[]).length > 0 && <div className="msg-applied">Applied: {(m.meta!.applied as string[]).join(', ')}</div>}
               {prop && (
@@ -457,6 +470,7 @@ function CoordinatorChat({ project, accounts, sessionId, messages, thinking, liv
       {plan &&<div className="agent-dock"><PlanCard items={plan} live={!!thinking} /></div>}
       <div className="composer" onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={e => { e.preventDefault(); uploads.add(Array.from(e.dataTransfer.files)); }}>
         {picking && <CoordinatorPicker o={opts} accounts={accounts} onClose={closePicker} />}
+        {slash.open && <SlashMenu items={slash.items} selected={slash.selected} choose={slash.choose} />}
         {!!uploads.items.length && <div className="chat-images">{uploads.items.map(x => (
           <div className={`chat-image${x.preview ? '' : ' chat-file'}${x.error ? ' failed' : ''}`} key={x.key} title={x.error ?? `${x.file.name} · ${fmtBytes(x.file.size)}`}>
             {x.preview ? <img src={x.preview} alt={x.file.name} /> : <FileChip name={x.file.name} size={x.file.size} />}
@@ -464,12 +478,17 @@ function CoordinatorChat({ project, accounts, sessionId, messages, thinking, liv
             <button aria-label={`Remove ${x.file.name}`} onClick={() => uploads.remove(x.key)}><Ic i={X} size={14} /></button>
           </div>))}</div>}
         <ComposerGrip box={box} />
+        {slash.chip && <button className="slash-chip" onClick={() => { slash.setChip(null); box.current?.focus(); }}>/{slash.chip.name} ×</button>}
         <textarea ref={box} value={text} rows={3} placeholder="Message the coordinator" onChange={e => setText(e.target.value)}
+          spellCheck={false} autoCorrect="off" autoCapitalize="off" hidden={composer.preview}
+          onSelect={slash.onSelect} role="combobox" aria-autocomplete="list" aria-expanded={slash.open} aria-controls={slash.open ? 'slash-commands' : undefined} aria-activedescendant={slash.open && slash.items[slash.selected] ? `slash-option-${slash.selected}` : undefined}
           onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); uploads.add(files); } }}
-          onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
+          onKeyDown={composer.handleKeyDown} />
+        {composer.preview && <Markdown className="composer-preview" text={text} />}
         <div className="composer-bar">
           <input ref={fileInput} type="file" multiple hidden onChange={e => { uploads.add(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
           <button aria-label="Attach files" title={`Attach files (up to ${MAX_FILES}, ${MAX_FILE_MB} MB each)`} disabled={!sessionId} onClick={() => fileInput.current?.click()}><Ic i={Paperclip} size={16} /></button>
+          <button className="preview-toggle" aria-pressed={composer.preview} onClick={() => { composer.setPreview(!composer.preview); if (composer.preview) requestAnimationFrame(() => box.current?.focus()); }}>Xem trước</button>
           <button className="coord-chip" aria-expanded={picking} onClick={() => setPicking(v => !v)} title="Choose the account, model and effort the coordinator uses">
             {opts.summary.state && <Dot state={opts.summary.state} />}
             <span className="coord-chip-acct">{opts.summary.account}</span>
@@ -477,7 +496,7 @@ function CoordinatorChat({ project, accounts, sessionId, messages, thinking, liv
             {opts.summary.effort && <span className="coord-chip-effort">{opts.summary.effort}</span>}
             <Ic i={ChevronDown} size={14} />
           </button>
-          <button className="primary icon-send" disabled={(!text.trim() && !uploads.items.length) || uploads.busy || !sessionId} onClick={send} title={uploads.busy ? 'Waiting for the files to upload' : 'Send (Enter). Shift + Enter for a new line'}><Ic i={ArrowUp} /></button>
+          <button className="primary icon-send" disabled={(!text.trim() && !uploads.items.length && !slash.chip) || uploads.busy || !sessionId} onClick={send} title={uploads.busy ? 'Waiting for the files to upload' : 'Send (Enter). Shift + Enter for a new line'}><Ic i={ArrowUp} /></button>
         </div>
       </div>
     </div>
@@ -705,10 +724,12 @@ function CoordinatorRecord({ task }: { task: Task }) {
   );
 }
 
-function AgentChat({ task, info, accounts, logTick, onError, reload }: { task: Task; info: TaskModelInfo | undefined; accounts: Account[]; logTick: number; onError: (e: string) => void; reload: () => void }) {
+function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onError, reload }: { task: Task; info: TaskModelInfo | undefined; accounts: Account[]; logTick: number; s: Plexus; tasks: Task[]; onActivate: (id: string) => void; onError: (e: string) => void; reload: () => void }) {
   const [runs, setRuns] = useState<RunTurns[] | null>(null);
   const [text, setText] = useDraft(`task:${task.id}`);
   const box = useRef<HTMLTextAreaElement>(null);
+  const slash = useSlashMenu(task.projectId, 'agent', text, setText, box, tasks.map(t => ({ id: `T${t.seq}`, label: t.title, kind: 'task' as const })));
+  const fileInput = useRef<HTMLInputElement>(null);
   const [picking, setPicking] = useState(false);
   const closePicker = useCallback(() => setPicking(false), []);
   const catalog = useModels();
@@ -731,12 +752,22 @@ function AgentChat({ task, info, accounts, logTick, onError, reload }: { task: T
   const finished = ['done', 'failed', 'cancelled'].includes(task.status);
   const send = () => {
     const t = text.trim();
-    if (!t) return;
+    if (!t && !slash.chip) return;
     setText('');
     follow.toEnd();
-    const req = finished ? api('POST', `/api/tasks/${task.id}/continue`, { instructions: t }) : api('POST', `/api/tasks/${task.id}/message`, { text: t });
-    req.then(reload).catch(e => { setText(t); onError(e.message); });
+    if (slash.chip?.kind === 'ui') {
+      if (slash.chip.name === 'new') void s.createSession().then(c => { s.setSessionId(c.id); onActivate(COORDINATOR); }).catch(e => onError(e.message));
+      if (slash.chip.name === 'model') setPicking(true);
+      if (slash.chip.name === 'help') slash.showHelp();
+      if (slash.chip.name === 'attach') fileInput.current?.click();
+      slash.setChip(null); return;
+    }
+    const req = slash.chip ? sendAgentCommand(task.id, { name: slash.chip.name, args: t }, t)
+      : finished ? api('POST', `/api/tasks/${task.id}/continue`, { instructions: t }) : api('POST', `/api/tasks/${task.id}/message`, { text: t });
+    const oldChip = slash.chip; slash.setChip(null);
+    req.then(reload).catch(e => { setText(t); slash.setChip(oldChip); onError(e.message); });
   };
+  const composer = useMarkdownComposer(box, setText, send, slash.onKeyDown);
   const lastRun = runs?.at(-1);
   const acct = accounts.find(a => a.id === (lastRun?.accountId ?? task.accountId ?? task.lastAccountId));
   const total = sumUsage((runs ?? []).map(r => r.usage));
@@ -836,18 +867,23 @@ function AgentChat({ task, info, accounts, logTick, onError, reload }: { task: T
 
       <div className="composer">
         {picking && info && <AgentPicker task={task} info={info} accounts={accounts} catalog={catalog} onError={onError} reload={reload} onClose={closePicker} />}
+        {slash.open && <SlashMenu items={slash.items} selected={slash.selected} choose={slash.choose} />}
         <ComposerGrip box={box} />
-        <textarea ref={box} value={text} rows={3}
+        <input ref={fileInput} type="file" hidden onChange={e => { if (e.target.files?.length) onError('File attachments are not supported in agent chat yet.'); e.target.value = ''; }} />
+        {slash.chip && <button className="slash-chip" onClick={() => { slash.setChip(null); box.current?.focus(); }}>/{slash.chip.name} ×</button>}
+        <textarea ref={box} value={text} rows={3} spellCheck={false} autoCorrect="off" autoCapitalize="off" hidden={composer.preview}
           placeholder={finished ? 'More work or a question for this agent (it continues its own conversation)' : task.status === 'blocked' ? 'Answer the agent, it waits for this' : 'Message for this agent, delivered with its next run'}
-          onChange={e => setText(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
+          onChange={e => setText(e.target.value)} onSelect={slash.onSelect} role="combobox" aria-autocomplete="list" aria-expanded={slash.open} aria-controls={slash.open ? 'slash-commands' : undefined} aria-activedescendant={slash.open && slash.items[slash.selected] ? `slash-option-${slash.selected}` : undefined} onKeyDown={composer.handleKeyDown} />
+        {composer.preview && <Markdown className="composer-preview" text={text} />}
         <div className="composer-bar">
+          <button className="preview-toggle" aria-pressed={composer.preview} onClick={() => { composer.setPreview(!composer.preview); if (composer.preview) requestAnimationFrame(() => box.current?.focus()); }}>Xem trước</button>
           <button className="coord-chip" aria-expanded={picking} disabled={!info?.editable} onClick={() => setPicking(v => !v)} title={chipTitle}>
             <span className="coord-chip-acct">{chipAcct}</span>
             <span className="coord-chip-model">{chipModel}</span>
             {sm.effort && <span className="coord-chip-effort">{sm.effort}</span>}
             <Ic i={ChevronDown} size={14} />
           </button>
-          <button className="primary icon-send" disabled={!text.trim()} onClick={send}
+          <button className="primary icon-send" disabled={!text.trim() && !slash.chip} onClick={send}
             title={finished ? 'Continue this agent (Enter). Shift + Enter for a new line' : 'Send (Enter). Shift + Enter for a new line'}><Ic i={ArrowUp} /></button>
         </div>
       </div>

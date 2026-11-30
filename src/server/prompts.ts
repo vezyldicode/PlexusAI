@@ -7,8 +7,8 @@ import { getRequest } from './requests.ts';
 import { readDecisions, readMemory } from './projects.ts';
 import { directivesChangedAt, directivesFor, readerOf } from './directives.ts';
 import { getTask, isUserFollowUp, shortId } from './tasks.ts';
-import { appConfig } from './config.ts';
 import { autoCommit, baseRef } from './checkout.ts';
+import { requiredSkillPrompt } from './skills.ts';
 
 export const TASK_DIR = '.plexus-task';
 export const RESULT_FILE = `${TASK_DIR}/result.json`;
@@ -120,10 +120,12 @@ export function buildTaskParts(p: Project, t: Task, role: Role, account: Account
     ? '\nFor this Request, grade only its numbered D criteria. Use the project goal and recorded decisions to check alignment. Describe conflicts, how to try the result, and limitations in the report.'
     : '';
   const system = `# RULES\n${base()}\n\n# YOUR ROLE: ${role.name}\n${role.instructions}${scope}`;
+  const optionalSkills = skills.filter(name => !t.skills?.includes(name));
   const prompt = [
     ctx.shared,
     requestSection(t),
-    skills.length ? `# SKILLS\nThese skills are installed in this repository (.claude/skills or .agents/skills); use them when relevant: ${skills.join(', ')}` : '',
+    optionalSkills.length ? `# SKILLS\nThese skills are installed in this repository (.claude/skills or .agents/skills); use them when relevant: ${optionalSkills.join(', ')}` : '',
+    requiredSkillPrompt(t.skills ?? []),
     ctx.task ? `# PROJECT CONTEXT FOR THIS TASK\n${ctx.task}` : '',
     laneNotes(p, t),
     taskSection(p, t),
@@ -200,6 +202,7 @@ unfinished earlier work unless the message asks for it.`
     `# NEXT STEP IN THIS CONVERSATION\nYou are continuing in the same worktree and conversation as before, now as the ${role.name}. The rules, project\ncontext and your earlier work above still apply. ${how}${fromUser}`,
     t.kind === 'ingest' ? `## Goal (may have changed)\n${readMemory(p, 'goal.md') || p.goal || '(see documentation)'}` : '',
     directives,
+    requiredSkillPrompt(t.skills ?? []),
     t.role === 'lead' ? requestSection(t) : resumeRequest(t),
     newDecisions(p, t.cliUsedAt),
     taskSection(p, t),
@@ -226,6 +229,7 @@ checklist), and your reply is not shown in the chat. You work in a new git workt
 current directory, branch ${t.branch ?? '(see TASK)'}, created from ${baseRef(p)}); the project folder you saw above is
 not yours to edit. Use what you already learned above (files, causes, decisions) instead of searching again.`,
     system,
+    requiredSkillPrompt(t.skills ?? []),
     `## Directives from the user for you (must be followed; they replace any directives in the conversation above)\n${directives || '(none)'}`,
     requestSection(t),
     taskSection(p, t),
@@ -255,7 +259,7 @@ export interface StatusDigest { tasks: string; accounts: string; events: string;
 const COORDINATOR_META = `<!-- plexus-meta\nrole: coordinator\nkind: coordinator\ntask_id: chat\nresult_file: none\n-->`;
 const statusSection = (p: Project, status: StatusDigest, title = 'STATUS') =>
   `# ${title}\nProject status: ${p.status} · phase: ${p.phase}\nTask counts: ${status.counts}${status.requests ? `\n\n## Requests\n${status.requests}` : ''}\n\n## Tasks\n${status.tasks}\n\n## Accounts\n${status.accounts}\n\n## Recent events\n${status.events}`;
-const fmtMsg = (m: ChatMessage) => `[${m.author}] ${head(m.text, appConfig().chatMessageChars)}`;
+const fmtMsg = (m: ChatMessage) => `[${m.author}] ${typeof m.meta?.expandedText === 'string' ? m.meta.expandedText : m.text}`;
 
 /** Where things are and how the coordinator acts: with the plexus tools when the CLI loaded them, else with JSON actions. */
 function coordinatorGuide(p: Project, tools: boolean): string {
@@ -308,7 +312,7 @@ export function buildCoordinatorTurnPrompt(p: Project, status: StatusDigest, new
   return [
     COORDINATOR_META,
     statusSection(p, status, 'STATUS (changes since your last reply)'),
-    news.length ? `# NEW SINCE YOUR LAST REPLY\n${news.slice(-appConfig().chatHistoryMessages).map(fmtMsg).join('\n')}` : '',
+    news.length ? `# NEW SINCE YOUR LAST REPLY\n${news.map(fmtMsg).join('\n')}` : '',
     `USER MESSAGE:\n${userText}\n---`,
     tools ? 'Use the plexus tools only where the answer needs them; answer with the OUTPUT JSON as before.' : 'Answer with the OUTPUT JSON as before.',
   ].filter(Boolean).join('\n\n');
@@ -316,7 +320,7 @@ export function buildCoordinatorTurnPrompt(p: Project, status: StatusDigest, new
 
 /** The first turn of a coordinator conversation: the variable part (context, status, chat); the rest is in the system prompt. */
 export function buildCoordinatorPrompt(p: Project, status: StatusDigest, history: ChatMessage[], userText: string): string {
-  const hist = history.slice(-appConfig().chatHistoryMessages).map(fmtMsg).join('\n');
+  const hist = history.map(fmtMsg).join('\n');
   const ctx = projectContext(p, PROFILES.coordinator, null);
   return [
     COORDINATOR_META,

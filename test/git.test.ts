@@ -2,7 +2,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -252,5 +252,35 @@ test('only one chat session edits the main checkout at a time', async () => {
   assert.match(await beginMainEdit(p.id, b.id), /You may edit/);
   await closeSessionWorkspace(p.id, b.id);
   assert.equal(orchestrator.mainHolder(p.id), undefined, 'deleting the holding session releases the folder');
+});
+
+test('the coordinator gets the project\'s ignored files; a .env it forces into git never reaches git but reaches the folder', async () => {
+  const { baseRef } = await import('../src/server/checkout.ts');
+  const { getProject } = await import('../src/server/projects.ts');
+  const p = await freshProject('coord-ignored');
+  writeFileSync(join(p.path, '.gitignore'), '.env\n');
+  writeFileSync(join(p.path, '.env'), 'KEY=1\n');
+  const s = createSession(p.id, 'secrets');
+  const wt = wtPath(await coordinatorWorkspace(p.id, s.id));
+  assert.equal(readFileSync(join(wt, '.env'), 'utf8'), 'KEY=1\n', 'copied into the coordinator worktree');
+
+  writeFileSync(join(wt, '.env'), 'KEY=2\n');
+  writeFileSync(join(wt, 'b.txt'), 'b\n');
+  git(wt, 'add', '-f', '.env', 'b.txt');
+  git(wt, 'commit', '-qm', 'agent forces .env in');
+  const reply = await mergeCoordinatorWorkspace(p.id, 'feat: b', s.id);
+  assert.match(reply, /Merged/);
+  assert.match(reply, /\.env/);
+
+  assert.equal(readFileSync(join(p.path, '.env'), 'utf8'), 'KEY=2\n', 'the change reaches the folder, outside git');
+  assert.ok(existsSync(join(p.path, 'b.txt')));
+  for (const ref of [baseRef(getProject(p.id)!), 'main']) {
+    assert.ok(!git(p.path, 'ls-tree', '-r', '--name-only', ref).split('\n').includes('.env'), `.env is not in ${ref}`);
+  }
+
+  // Changing only an ignored file still reaches the folder.
+  writeFileSync(join(wt, '.env'), 'KEY=3\n');
+  assert.match(await mergeCoordinatorWorkspace(p.id, 'chore: key', s.id), /\.env/);
+  assert.equal(readFileSync(join(p.path, '.env'), 'utf8'), 'KEY=3\n');
 });
 }

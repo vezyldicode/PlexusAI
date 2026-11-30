@@ -175,12 +175,20 @@ const PROJECT_GROUPS: Group<PK>[] = [
     { key: 'maxCompactions', label: 'Stop after compactions', kind: 'slider', min: 0, max: 10, zero: 'No limit', tip: 'When the context of an agent has been compacted this many times in one run, the work is larger than one session: Plexus stops it, has it commit and report what is left. Claude only' },
     { key: 'decisionsCompactAt', label: 'Compact decision log at', kind: 'slider', unit: 'chars', min: 0, max: 30000, step: 500, zero: 'Never', tip: 'When the decision log grows past this, a librarian task rewrites it shorter. 0 never compacts it' },
   ] },
+  { title: 'Files outside git', fields: [
+    { key: 'ignoredFiles', label: 'Git-ignored files for agents', kind: 'seg', tip: 'Files your .gitignore keeps out of git (.env, keys, local config) are not in an agent worktree unless Plexus copies them. What it copies goes back to this folder when the work is accepted, never into git. Dependencies and build output are never copied', options: [
+      { value: 'all', label: 'All', tip: 'Copy every git-ignored file except dependencies, build output, caches and logs' },
+      { value: 'listed', label: 'Only listed', tip: 'Copy only the paths listed below' },
+      { value: 'none', label: 'None', tip: 'Agents never see these files: for secrets that must not reach an AI provider' },
+    ] },
+    { key: 'ignoredFilesPaths', label: 'Paths to copy', kind: 'text', placeholder: '.env, config/*.local.json, secrets/', tip: 'Used with Only listed. Comma-separated, like .gitignore: a name matches anywhere, a path with / from the project root, * within a folder, ** across folders, a folder takes everything in it' },
+  ] },
 ];
 
 /** Keys each tab owns, for "reset to default" on the whole tab. */
 export const engineKeys = (tab: EngineTab): CK[] => ENGINE_GROUPS[tab].groups.flatMap(g => g.fields.map(f => f.key));
 const PROJECT_KEYS: (keyof ProjectSettings)[] = ['pipeline', 'maxParallel', 'maxTasks', 'maxAttempts', 'maxEvalRounds', 'reviewPolicy', 'reviewEnabled', 'reviewMinLines',
-  'maxReviewCycles', 'independentReviewWaitMin', 'qaPhase', 'quotaStrategy', 'resumeSessions', 'autocompactTokens', 'maxCompactions', 'decisionsCompactAt'];
+  'maxReviewCycles', 'independentReviewWaitMin', 'qaPhase', 'quotaStrategy', 'resumeSessions', 'autocompactTokens', 'maxCompactions', 'decisionsCompactAt', 'ignoredFiles', 'ignoredFilesPaths'];
 
 // ---------------------------------------------------------------- controls
 
@@ -424,7 +432,7 @@ export function ProjectSettingsPanel({ project, reloadProject, store, scope, onS
         <GroupBlock key={g.title} g={g}>
           {g.fields.map(f => (
             <Row key={f.key} f={f} value={projValue(cur, f.key)} def={projValue(base, f.key)}
-              disabled={f.key === 'reviewMinLines' && projValue(cur, 'review') !== 'auto'}
+              disabled={(f.key === 'reviewMinLines' && projValue(cur, 'review') !== 'auto') || (f.key === 'ignoredFilesPaths' && cur.ignoredFiles !== 'listed')}
               onValue={x => apply(projPatch(f.key, x))}
               onReset={() => apply(projPatch(f.key, projValue(base, f.key)), true)} />
           ))}

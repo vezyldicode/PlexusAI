@@ -43,7 +43,7 @@ export function createPlannedTasks(p: Project, plan: Task, items: NonNullable<Ag
     const t = createTask(p.id, {
       title: it.title, description: it.description, role, kind: scoped && role === 'solo' ? 'solo' : role === 'implementer' ? 'build' : 'custom',
       acceptance: it.acceptance, acIds: it.ac_ids, priority: it.priority ?? 50, paths: it.paths,
-      originSessionId: plan.originSessionId, ...(scoped ? { requestId: plan.requestId, adhoc: true } : {}),
+      originSessionId: plan.originSessionId, skills: plan.skills, ...(scoped ? { requestId: plan.requestId, adhoc: true } : {}),
     });
     if (it.key) refs.set(it.key, t.id);
     refs.set(it.title, t.id);

@@ -59,7 +59,9 @@ const PROJECT_NUM: { [K in keyof ProjectSettings]?: [number, number] } = {
 };
 const PROJECT_ENUM: { [K in keyof ProjectSettings]?: readonly string[] } = {
   quotaStrategy: ['spread', 'drain', 'priority'], pipeline: ['auto', 'single', 'team'], reviewPolicy: ['auto', 'always', 'never'],
+  ignoredFiles: ['all', 'listed', 'none'],
 };
+const PROJECT_STR = new Set<keyof ProjectSettings>(['ignoredFilesPaths']);
 const PROJECT_BOOL = new Set<keyof ProjectSettings>(['reviewEnabled', 'qaPhase', 'resumeSessions']);
 
 /** Project settings from the API, clamped and typed; unknown keys dropped (coordinator choices pass through). */
@@ -72,6 +74,7 @@ export function cleanProjectSettings(s: Record<string, unknown>): Partial<Projec
     if (range) { const n = Number(v); if (Number.isFinite(n)) out[k] = Math.min(range[1], Math.max(range[0], Math.round(n))); }
     else if (values) { if (typeof v === 'string' && values.includes(v)) out[k] = v; }
     else if (PROJECT_BOOL.has(key)) { if (typeof v === 'boolean') out[k] = v; }
+    else if (PROJECT_STR.has(key)) { if (typeof v === 'string') out[k] = v.slice(0, 2000); }
     else out[k] = v;
   }
   return out as Partial<ProjectSettings>;
