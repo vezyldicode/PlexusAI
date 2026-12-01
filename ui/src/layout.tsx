@@ -87,7 +87,7 @@ export const composerMax = (viewport: number) => Math.max(COMPOSER_MIN, Math.min
  * Horizontal handle on the top edge of a chat composer: dragging up makes the message box taller.
  * The height is shared by every chat and kept across reloads; double-click returns to the default.
  */
-export function ComposerGrip({ box }: { box: RefObject<HTMLTextAreaElement | null> }) {
+export function ComposerGrip({ box }: { box: RefObject<HTMLElement | null> }) {
   const [height, setHeight] = useStored<number | null>('plexus.composer.h', null);
   const start = useRef<{ y: number; h: number } | null>(null);
   const [drag, setDrag] = useState(false);
@@ -95,7 +95,9 @@ export function ComposerGrip({ box }: { box: RefObject<HTMLTextAreaElement | nul
   // Apply the stored height, clamped again in case the window is now smaller.
   useEffect(() => {
     const el = box.current;
-    if (el) el.style.height = height == null ? '' : `${clamp(height, COMPOSER_MIN, composerMax(innerHeight))}px`;
+    // The box grows with its content up to its CSS max-height; a dragged height fixes both.
+    const px = height == null ? '' : `${clamp(height, COMPOSER_MIN, composerMax(innerHeight))}px`;
+    if (el) { el.style.height = px; el.style.maxHeight = px; }
   }, [box, height]);
   const move = useCallback((e: PointerEvent) => { if (start.current) set(start.current.h + start.current.y - e.clientY); }, [set]);
   const up = useCallback(() => {

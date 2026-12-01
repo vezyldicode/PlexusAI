@@ -1,11 +1,12 @@
-import { useEffect, useState, type KeyboardEvent, type RefObject } from 'react';
+import { useEffect, useState, type RefObject } from 'react';
+import type { ComposerBox } from './MarkdownComposer.tsx';
 import { chatCommands, type ChatCommand } from '../api.ts';
 import { argumentSuggestions, matches, slashQuery, splitCommand, nextSelection } from './slash-menu-logic.ts';
 
 const recentKey = 'plexus.chat.commands';
 
 export function useSlashMenu(projectId: string, scope: 'coordinator' | 'agent', text: string, setText: (s: string) => void,
-  box: RefObject<HTMLTextAreaElement | null>, ids: { id: string; label: string; kind: 'task' | 'request' }[]) {
+  box: RefObject<ComposerBox | null>, ids: { id: string; label: string; kind: 'task' | 'request' }[]) {
   const [commands, setCommands] = useState<ChatCommand[]>([]);
   const [chip, setChip] = useState<ChatCommand | null>(null);
   const [cursor, setCursor] = useState(0);
@@ -33,19 +34,19 @@ export function useSlashMenu(projectId: string, scope: 'coordinator' | 'agent', 
       if (!command) return;
       setChip(command); setText(help ? '' : splitCommand(text)); setHelp(false); setDismissed(false); remember(command.name);
     } else if (items[index]) setText(items[index].id + ' ');
-    requestAnimationFrame(() => { box.current?.focus(); box.current?.setSelectionRange(box.current.value.length, box.current.value.length); });
+    requestAnimationFrame(() => box.current?.focusEnd());
   };
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+  const onKeyDown = (e: KeyboardEvent) => {
     if (open) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setSelected(i => nextSelection(i, items.length, e.key === 'ArrowDown' ? 1 : -1)); return true; }
       if (e.key === 'Escape') { e.preventDefault(); setHelp(false); setDismissed(true); return true; }
       if (e.key === 'Enter' && (!items.length || (chip && !text)) && !help) return false;
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); if (items.length) choose(); return true; }
     }
-    if (chip && e.key === 'Backspace' && !text && e.currentTarget.selectionStart === 0) { e.preventDefault(); setChip(null); return true; }
+    if (chip && e.key === 'Backspace' && !text && (box.current?.cursor() ?? 0) === 0) { e.preventDefault(); setChip(null); return true; }
     return false;
   };
-  return { chip, setChip, commands, open, items, selected, choose, onKeyDown, onSelect: () => setCursor(box.current?.selectionStart ?? 0), showHelp: () => { setHelp(true); setDismissed(false); }, remember };
+  return { chip, setChip, commands, open, items, selected, choose, onKeyDown, onSelect: () => setCursor(box.current?.cursor() ?? 0), showHelp: () => { setHelp(true); setDismissed(false); }, remember };
 }
 
 export function SlashMenu({ items, selected, choose }: { items: ReturnType<typeof useSlashMenu>['items']; selected: number; choose: (index: number) => void }) {
