@@ -8,7 +8,7 @@ mkdirSync(runtime, { recursive: true });
 const root = mkdtempSync(join(runtime, 'requests-'));
 process.env.PLEXUS_HOME = join(root, 'home');
 const { createRequest, listRequests, getRequest, findRequest, updateRequest, closeRequest, reopenRequest, setCharter,
-  setStage, addReview, decideReview, listReviews } = await import('../src/server/requests.ts');
+  setStage, addReview, decideReview, listReviews, markDone } = await import('../src/server/requests.ts');
 const { createTask, getTask } = await import('../src/server/tasks.ts');
 const { createSession, getSession } = await import('../src/server/chat.ts');
 const { createProject, deleteProject } = await import('../src/server/projects.ts');
@@ -44,6 +44,30 @@ test('verdicts apply to the latest round and reopening preserves the review hist
   assert.deepEqual(history.map(r => [r.round, r.verdict]), [[1, 'rejected'], [2, 'accepted'], [3, 'closed_unverified']]);
   assert.deepEqual(history[0].criteria, criteria);
   assert.ok(history.every(r => r.decidedAt));
+});
+
+test('marking a Request done accepts it without verification and records the decision', () => {
+  const fresh = createRequest('done', { title: 'Done without verify' });
+  const done = markDone(fresh.id);
+  assert.deepEqual([done.status, done.stage], ['closed', 'accepted']);
+  assert.ok(done.closedAt);
+  assert.deepEqual(listReviews(fresh.id).map(r => [r.round, r.verdict, r.criteria.length]), [[1, 'accepted', 0]]);
+  assert.throws(() => markDone(fresh.id), /not open/);
+  assert.throws(() => markDone('missing'), /no such request/);
+
+  // A round awaiting the user's verdict takes it, instead of adding another.
+  const { id } = createRequest('done', { title: 'Done while awaiting' });
+  setStage(id, 'verifying');
+  addReview(id, 'done-T9', [{ id: 'D1', text: 'Builds', pass: false, evidence: 'failed' }], 'Report');
+  setStage(id, 'awaiting');
+  assert.equal(markDone(id).stage, 'accepted');
+  const history = listReviews(id);
+  assert.deepEqual(history.map(r => [r.round, r.verdict]), [[1, 'accepted']]);
+  assert.ok(history[0].decidedAt);
+  // Reopened, it can be marked done again: a new round records it.
+  reopenRequest(id);
+  markDone(id);
+  assert.deepEqual(listReviews(id).map(r => [r.round, r.verdict]), [[1, 'accepted'], [2, 'accepted']]);
 });
 
 test('a Request charter round-trips, keeps fields not given and records its author', () => {

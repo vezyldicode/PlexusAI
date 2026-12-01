@@ -1,5 +1,15 @@
 # Plexus
 
+## Chat commands (server API)
+
+`GET /api/chat-commands?scope=coordinator|agent&project=<project-id>` returns command names, kinds, descriptions and argument hints. Built-in commands take precedence over enabled skills and project templates in `.plexus/commands/*.md`. Agent scope includes only commands that apply to an agent.
+
+Send `{ text, sessionId, command: { name, args } }` to `POST /api/projects/:id/messages`. Agent `/message` and `/continue` endpoints accept the same `command` object alongside their existing text/instructions fields. The server stores command metadata with the user message. Controls (`pause`, `resume`, `stop`, `task`, `cancel`, `verify`, `accept`) execute directly without a coordinator model call. `new`, `model`, `attach` and `help` are interface commands.
+
+Project command files use `description` and `argument-hint` frontmatter; their body becomes the message with each `$ARGUMENTS` replaced literally by the supplied arguments. Built-in `plan`, `review` and `fix` templates work the same way. An enabled skill name, such as `/unslop Improve this screen`, loads the full skill instructions and supporting file paths into the prompt. Tasks created in that turn, their descendants and continuations retain the mandatory skill. Required skill files stay in the registry rather than being copied into the user's project.
+
+Coordinator `/compact [focus]` summarizes the active conversation using its current account and model, persists a summary with token estimates, and forgets the CLI session. Subsequent cold prompts use the latest summary plus every later message. Chats compact automatically above the configured context threshold. `/clear` resets the context boundary while preserving visible history; `/context` reports context usage. Failed compaction preserves the prior context and session.
+
 Phần mềm điều phối một nhóm AI (nhiều account Claude Code và Codex) tự phát triển một dự án phần mềm từ documentation tới thành phẩm. Các AI tự đọc tài liệu, tự lập kế hoạch, làm song song, review chéo, kiểm thử, đánh giá theo tiêu chí hoàn thành. Khi một account hết quota, task tự chuyển sang account khác.
 
 - Thiết kế: [docs/01-feasibility-and-architecture.md](docs/01-feasibility-and-architecture.md)

@@ -9,7 +9,7 @@ function rowToTask(r: any): Task {
     status: r.status, deps: json(r.deps, []), parentId: r.parent_id, branch: r.branch, worktree: r.worktree, priority: r.priority,
     attempts: r.attempts, accountId: r.account_id, lastAccountId: r.last_account_id, authorAccountId: r.author_account_id,
     reviewCycles: r.review_cycles, acceptance: json(r.acceptance, []), acIds: json(r.ac_ids, []), result: json<AgentResult | null>(r.result, null), error: r.error,
-    models: json(r.models, {}), efforts: json(r.efforts, {}), paths: json(r.paths, []), originSessionId: r.origin_session_id ?? null,
+    models: json(r.models, {}), efforts: json(r.efforts, {}), paths: json(r.paths, []), skills: json(r.skills, []), originSessionId: r.origin_session_id ?? null,
     adhoc: !!r.adhoc, cliSessionId: r.cli_session_id ?? null, cliAccountId: r.cli_account_id ?? null,
     cliCtxTokens: r.cli_ctx_tokens ?? 0, cliUsedAt: r.cli_used_at ?? null, cliForkCwd: r.cli_fork_cwd ?? null, pinnedAccountId: r.pinned_account_id ?? null,
     laneFrom: r.lane_from ?? null, requestId: r.request_id ?? null, follows: parseFollows(r.follows),
@@ -76,6 +76,7 @@ export function createTask(projectId: string, t: {
   laneFrom?: Task | null;
   pinnedAccountId?: string | null;
   inbox?: string[];
+  skills?: string[];
 }): Task {
   const db = getDb();
   const seq = ((db.prepare('SELECT MAX(seq) AS m FROM tasks WHERE project_id = ?').get(projectId) as any)?.m ?? 0) + 1;
@@ -89,11 +90,12 @@ export function createTask(projectId: string, t: {
     (t.parentId ? getTask(t.parentId)?.requestId : null) ?? t.laneFrom?.requestId ?? null;
   // Reusing an agent's conversation (laneFrom) is not "builds on": only explicit or inferred links are kept.
   const follows = t.follows?.length ? JSON.stringify([...new Set(t.follows)]) : null;
+  const skills = [...new Set([...(t.parentId ? getTask(t.parentId)?.skills ?? [] : []), ...(t.laneFrom?.skills ?? []), ...(t.skills ?? [])])];
   db.prepare(`INSERT INTO tasks (id, project_id, seq, title, description, role, kind, status, deps, parent_id, branch, worktree, priority,
-              acceptance, ac_ids, author_account_id, review_cycles, paths, origin_session_id, adhoc, last_account_id, created_at, updated_at, request_id, follows)
-              VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+              acceptance, ac_ids, author_account_id, review_cycles, paths, origin_session_id, adhoc, last_account_id, created_at, updated_at, request_id, follows, skills)
+              VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(id, projectId, seq, t.title, t.description ?? '', t.role, t.kind, JSON.stringify(t.deps ?? []), t.parentId ?? null, t.branch ?? null,
-      t.worktree ?? null, t.priority ?? 50, JSON.stringify(t.acceptance ?? []), JSON.stringify(acIds), t.authorAccountId ?? null, t.reviewCycles ?? 0, JSON.stringify(normPaths(t.paths ?? [])), origin, adhoc ? 1 : 0, t.lastAccountId ?? null, now(), now(), requestId, follows);
+      t.worktree ?? null, t.priority ?? 50, JSON.stringify(t.acceptance ?? []), JSON.stringify(acIds), t.authorAccountId ?? null, t.reviewCycles ?? 0, JSON.stringify(normPaths(t.paths ?? [])), origin, adhoc ? 1 : 0, t.lastAccountId ?? null, now(), now(), requestId, follows, JSON.stringify(skills));
   const lane = t.laneFrom ? laneFields(t.laneFrom) : null;
   if (lane || t.pinnedAccountId || t.inbox?.length) {
     updateTask(id, { ...(lane ?? {}), ...(t.pinnedAccountId ? { pinnedAccountId: t.pinnedAccountId } : {}), ...(t.inbox?.length ? { inbox: t.inbox } : {}) }, true);
@@ -108,7 +110,7 @@ const COLS: Record<string, string> = {
   priority: 'priority', attempts: 'attempts', accountId: 'account_id', lastAccountId: 'last_account_id', authorAccountId: 'author_account_id',
   reviewCycles: 'review_cycles', result: 'result', error: 'error', acceptance: 'acceptance', acIds: 'ac_ids', models: 'models', efforts: 'efforts', paths: 'paths',
   cliSessionId: 'cli_session_id', cliAccountId: 'cli_account_id', cliCtxTokens: 'cli_ctx_tokens', cliUsedAt: 'cli_used_at', cliForkCwd: 'cli_fork_cwd',
-  pinnedAccountId: 'pinned_account_id', laneFrom: 'lane_from', inbox: 'inbox', requestId: 'request_id', follows: 'follows',
+  pinnedAccountId: 'pinned_account_id', laneFrom: 'lane_from', inbox: 'inbox', requestId: 'request_id', follows: 'follows', skills: 'skills',
 };
 
 /**

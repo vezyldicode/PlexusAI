@@ -51,3 +51,14 @@ test('follows reads legacy single ids and JSON lists', () => {
   getDb().prepare('UPDATE tasks SET follows = NULL WHERE id = ?').run(t.id);
   assert.deepEqual(getTask(t.id)!.follows, []);
 });
+
+test('required skills persist and propagate through child and continued tasks', () => {
+  const parent = createTask('skills', { ...work, skills: ['unslop', 'unslop'] });
+  const lane = createTask('skills', { ...work, skills: ['review-style'] });
+  const child = createTask('skills', { ...work, parentId: parent.id, laneFrom: lane, skills: ['fix-style'] });
+  assert.deepEqual(getTask(child.id)!.skills, ['unslop', 'review-style', 'fix-style']);
+  assert.deepEqual(createTask('skills', { ...work, parentId: child.id }).skills, child.skills);
+  updateTask(child.id, { skills: ['unslop'] });
+  assert.deepEqual(getTask(child.id)!.skills, ['unslop']);
+  assert.deepEqual(createTask('skills', work).skills, []);
+});

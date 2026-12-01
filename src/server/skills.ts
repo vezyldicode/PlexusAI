@@ -147,12 +147,24 @@ export function skillFiles(name: string): { path: string; size: number; content:
   return out;
 }
 
-/** Copy the enabled skills of a role into a worktree for both CLIs. */
-export function materializeSkills(worktree: string, names: string[]): string[] {
+/** Required skills are supplied in prompts, with supporting files read from the registry. */
+export function requiredSkillPrompt(names: string[]): string {
+  return [...new Set(names)].map(name => {
+    const skill = getSkill(name);
+    if (!skill?.enabled) throw new Error(`required skill is unavailable or disabled: ${name}`);
+    const entry = join(skill.path, 'SKILL.md');
+    const files = skillFiles(name).filter(f => f.path !== 'SKILL.md').map(f => `- ${join(skill.path, f.path)}`);
+    return `# REQUIRED SKILL: ${name}\nYou must follow this skill for this task and any tasks you create. Read supporting files from their original paths; do not copy the skill into the project.\n\nSource: ${entry}\n\n${readFileSync(entry, 'utf8')}${files.length ? `\n\nSupporting files:\n${files.join('\n')}` : ''}`;
+  }).join('\n\n');
+}
+
+/** Copy optional role skills; required skills are loaded directly into the prompt. */
+export function materializeSkills(worktree: string, names: string[], required: string[] = []): string[] {
   const used: string[] = [];
   for (const n of names) {
     const s = getSkill(n);
     if (!s?.enabled || !existsSync(s.path)) continue;
+    if (required.includes(n)) { used.push(n); continue; }
     for (const base of ['.claude/skills', '.agents/skills']) {
       const dest = join(worktree, base, n);
       rmSync(dest, { recursive: true, force: true });

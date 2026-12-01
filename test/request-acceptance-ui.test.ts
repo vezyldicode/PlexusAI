@@ -7,7 +7,7 @@ const request = { status: 'open', stage: 'open', objective: 'Deliver the result'
 
 test('verification is offered for chartered open/ready Requests and disabled while verifying', () => {
   for (const stage of [null, 'open', 'ready', 'verifying'] as const) {
-    assert.deepEqual(acceptanceActions({ ...request, stage }), { verify: true, verifying: stage === 'verifying', decide: false });
+    assert.deepEqual(acceptanceActions({ ...request, stage }), { verify: true, verifying: stage === 'verifying', decide: false, done: true });
   }
   assert.equal(acceptanceActions({ ...request, objective: '  ' }).verify, false);
   assert.equal(acceptanceActions({ ...request, objective: '', brief: 'Instructions' }).verify, true);
@@ -16,12 +16,13 @@ test('verification is offered for chartered open/ready Requests and disabled whi
 
 test('only open Requests awaiting acceptance offer verdict actions', () => {
   for (const stage of ['awaiting', 'accepted', 'rework'] as const) {
-    assert.deepEqual(acceptanceActions({ ...request, stage }), { verify: false, verifying: false, decide: stage === 'awaiting' });
+    assert.deepEqual(acceptanceActions({ ...request, stage }), { verify: false, verifying: false, decide: stage === 'awaiting', done: stage !== 'accepted' });
   }
   for (const stage of ['open', 'ready', 'awaiting', 'accepted', null] as const) {
     const actions = acceptanceActions({ ...request, stage, status: 'closed' });
     assert.equal(actions.verify, false);
     assert.equal(actions.decide, false);
+    assert.equal(actions.done, false);
   }
 });
 

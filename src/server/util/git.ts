@@ -121,6 +121,44 @@ export async function commitAll(cwd: string, message: string): Promise<boolean> 
   return r.code === 0;
 }
 
+/** Take `paths` out of git in the worktree's next commit, leaving the files on disk. Returns true if a commit was made. */
+export async function commitUntrack(cwd: string, paths: string[], message: string): Promise<boolean> {
+  for (let i = 0; i < paths.length; i += 200) await git(cwd, '--literal-pathspecs', 'rm', '--cached', '-q', '--ignore-unmatch', '--', ...paths.slice(i, i + 200));
+  if ((await git(cwd, 'diff', '--cached', '--quiet')).code === 0) return false;
+  return (await git(cwd, ...identity(), 'commit', '--no-verify', '-q', '-m', message)).code === 0;
+}
+
+/** Path of the worktree that has `branch` checked out, or null. */
+export async function worktreeOf(repo: string, branch: string): Promise<string | null> {
+  const r = await git(repo, 'worktree', 'list', '--porcelain');
+  for (const block of r.stdout.split(/\r?\n\r?\n/)) {
+    const lines = block.split(/\r?\n/);
+    if (lines.includes(`branch refs/heads/${branch}`)) return lines.find(l => l.startsWith('worktree '))?.slice('worktree '.length) ?? null;
+  }
+  return null;
+}
+
+/**
+ * Take `paths` out of `branch` in a new commit on it, without a worktree (a temporary index), for a branch no worktree
+ * has checked out. Returns true if a commit was made.
+ */
+export async function commitUntrackOnBranch(repo: string, branch: string, paths: string[], message: string): Promise<boolean> {
+  const head = await revParse(repo, `refs/heads/${branch}`);
+  if (!head) return false;
+  const idx = resolve(repo, (await gitOk(repo, 'rev-parse', '--git-path', `plexus-untrack-${process.pid}`)));
+  const env = { GIT_INDEX_FILE: idx };
+  try {
+    await gitBuf(repo, ['read-tree', head], env);
+    // Index only: `git rm --cached` would compare with the project folder's own HEAD and files and refuse.
+    for (let i = 0; i < paths.length; i += 200) await gitBuf(repo, ['update-index', '--force-remove', '--', ...paths.slice(i, i + 200)], env);
+    const tree = (await gitBuf(repo, ['write-tree'], env)).stdout.toString().trim();
+    if (!tree || tree === (await gitOk(repo, 'rev-parse', `${head}^{tree}`))) return false;
+    const commit = await gitOk(repo, ...identity(), 'commit-tree', tree, '-p', head, '-m', message);
+    await gitOk(repo, 'update-ref', `refs/heads/${branch}`, commit, head);
+    return true;
+  } finally { rmSync(idx, { force: true }); }
+}
+
 export async function diffStat(cwd: string, base: string): Promise<string> {
   const r = await git(cwd, 'diff', '--stat', `${base}...HEAD`);
   return r.stdout.trim();

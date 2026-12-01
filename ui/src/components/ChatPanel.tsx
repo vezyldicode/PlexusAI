@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowUp, Check, ChevronDown, ChevronRight, Download, FileText, Paperclip, PanelRightClose, PanelRightOpen, Pencil, Plus, RotateCcw, Square, Trash2, X, type LucideIcon } from 'lucide-react';
-import { api, clock, timeAgo, token } from '../api.ts';
+import { api, clock, timeAgo, token, sendChatCommand, sendAgentCommand } from '../api.ts';
 import type { LiveActivity, ProjectDetail, Plexus } from '../store.ts';
-import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project, Provider, Request, Role, RunTiming, Task, TaskModelInfo, TokenUsage } from '../types.ts';
+import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project, Provider, Role, RunTiming, Task, TaskModelInfo, TokenUsage } from '../types.ts';
 import { ContextMenu, Dot, Ic, label, Tokens, UsageBreakdown, fmtTokens } from '../ui.tsx';
 import { ComposerGrip, useDraft, useStored } from '../layout.tsx';
 import { COORDINATOR } from '../network/layout.ts';
@@ -10,6 +10,8 @@ import { groupEvents, parsePlan, PlanCard, ToolGroup } from '../activity.tsx';
 import { effortsFor, shownModel, useModels } from '../models.tsx';
 import { ModelEffort, modelLabel } from '../settings.tsx';
 import { Markdown, plain } from '../markdown.tsx';
+import { MarkdownEditor, type ComposerBox } from './MarkdownComposer.tsx';
+import { SlashMenu, useSlashMenu } from './SlashMenu.tsx';
 
 interface Props {
   s: Plexus;
@@ -20,7 +22,6 @@ interface Props {
   tabs: string[];
   active: string;
   onActivate: (id: string) => void;
-  onOpen: (id: string) => void;
   onClose: (id: string) => void;
   onPin: () => void;
   onUnpin: () => void;
@@ -30,18 +31,12 @@ interface Props {
   resizer: ReactNode;
 }
 
-export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, onOpen, onClose, onPin, onUnpin, onHide, onMouseEnter, onMouseLeave, resizer }: Props) {
+export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, onClose, onPin, onUnpin, onHide, onMouseEnter, onMouseLeave, resizer }: Props) {
   const byId = new Map(detail.tasks.map(t => [t.id, t]));
   const onCoordinator = active === COORDINATOR || !byId.has(active);
   const current = s.sessions.find(x => x.id === s.sessionId);
   // Looking at a session counts as reading it: system/agent notices that arrive meanwhile are acknowledged right away.
   const viewing = visible && onCoordinator;
-  // A task asked for in the coordinator chat links back to that conversation.
-  const origin = (t: Task | undefined) => {
-    const sid = t?.originSessionId;
-    const session = sid ? s.sessions.find(x => x.id === sid) : undefined;
-    return session ? { title: session.title, open: () => { s.setSessionId(session.id); onActivate(COORDINATOR); } } : null;
-  };
   useEffect(() => {
     if (viewing && current && current.unread > 0) api('POST', `/api/chat-sessions/${current.id}/read`).then(s.loadSessions).catch(() => {});
   }, [viewing, current?.id, current?.unread]);
@@ -56,11 +51,11 @@ export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, 
           {mode === 'overlay' && <button className="icon-btn" title="Close chat" aria-label="Close chat" onClick={() => { s.leaveSession(); onHide(); }}><Ic i={X} /></button>}
         </>} />
       {onCoordinator
-        ? <CoordinatorChat key={s.sessionId ?? ''} project={detail.project} accounts={s.accounts} sessionId={s.sessionId} messages={s.messages} thinking={s.sessionId ? s.thinking[s.sessionId] ?? null : null}
+        ? <CoordinatorChat key={s.sessionId ?? ''} project={detail.project} accounts={s.accounts} sessionId={s.sessionId} messages={s.messages} s={s} tasks={detail.tasks} thinking={s.sessionId ? s.thinking[s.sessionId] ?? null : null}
             live={s.sessionId ? s.live[s.sessionId] ?? null : null} onError={s.setError} reload={s.loadDetail} />
         : byId.get(active)!.kind === 'coordinator'
-          ? <CoordinatorRecord key={active} task={byId.get(active)!} origin={origin(byId.get(active))} requests={s.requests} byId={byId} onOpen={onOpen} reload={s.loadDetail} onError={s.setError} />
-          : <AgentChat key={active} task={byId.get(active)!} origin={origin(byId.get(active))} requests={s.requests} byId={byId} onOpen={onOpen} info={detail.models?.[active]} accounts={s.accounts} logTick={s.logTick} onError={s.setError} reload={s.loadDetail} />}
+          ? <CoordinatorRecord key={active} task={byId.get(active)!} />
+          : <AgentChat key={active} task={byId.get(active)!} info={detail.models?.[active]} accounts={s.accounts} logTick={s.logTick} s={s} tasks={detail.tasks} onActivate={onActivate} onError={s.setError} reload={s.loadDetail} />}
     </aside>
   );
 }
@@ -97,18 +92,31 @@ function Conversations({ project, s, tabs, byId, active, viewing, onActivate, on
   const busy = Object.keys(s.thinking).length > 0;
   const openTasks = tabs.map(id => byId.get(id)).filter((t): t is Task => !!t);
   const total = s.sessions.length + openTasks.length;
+  const back = task ? s.sessions.find(x => x.id === task.originSessionId) ?? current : undefined;
 
   return (
     <div className={`convs ${open ? 'open' : ''}`}>
       <div className="convs-head">
-        <button className="convs-toggle" aria-expanded={open} onClick={() => setOpen(o => !o)} title={open ? 'Hide conversations' : 'Show all conversations'}>
-          <span className="convs-chev"><Ic i={ChevronRight} size={14} /></span>
-          {task
-            ? <><Dot state={task.status} /><span className="num convs-id">T{task.seq}</span><span className="convs-title">{task.title}</span></>
-            : <><Dot state={busy ? 'running' : 'idle'} /><span className="convs-id">Coordinator</span><span className="convs-title">{current?.title || 'New chat'}</span></>}
-          {!open && unread > 0 && <span className="unread-dot" title={`${unread} unread`}>{unread > 9 ? '9+' : unread}</span>}
-          {!open && total > 1 && <span className="convs-count num" title="Conversations">{total}</span>}
-        </button>
+        {back ? (
+          // On an agent the row names the coordinator chat it came from (else the current one); clicking it goes back there.
+          <div className="convs-toggle convs-split">
+            <button className="convs-chev-btn" aria-expanded={open} aria-label={open ? 'Hide conversations' : 'Show all conversations'} title={open ? 'Hide conversations' : 'Show all conversations'} onClick={() => setOpen(o => !o)}>
+              <span className="convs-chev"><Ic i={ChevronRight} size={14} /></span>
+            </button>
+            <button className="convs-back" title="Back to this chat" onClick={() => pick(back.id)}>
+              <Dot state={s.thinking[back.id] ? 'running' : 'idle'} /><span className="convs-id">Coordinator</span><span className="convs-title">{back.title || 'New chat'}</span>
+              {!open && unread > 0 && <span className="unread-dot" title={`${unread} unread`}>{unread > 9 ? '9+' : unread}</span>}
+              {!open && total > 1 && <span className="convs-count num" title="Conversations">{total}</span>}
+            </button>
+          </div>
+        ) : (
+          <button className="convs-toggle" aria-expanded={open} onClick={() => setOpen(o => !o)} title={open ? 'Hide conversations' : 'Show all conversations'}>
+            <span className="convs-chev"><Ic i={ChevronRight} size={14} /></span>
+            <Dot state={busy ? 'running' : 'idle'} /><span className="convs-id">Coordinator</span><span className="convs-title">{current?.title || 'New chat'}</span>
+            {!open && unread > 0 && <span className="unread-dot" title={`${unread} unread`}>{unread > 9 ? '9+' : unread}</span>}
+            {!open && total > 1 && <span className="convs-count num" title="Conversations">{total}</span>}
+          </button>
+        )}
         {tools}
       </div>
       {open && (
@@ -375,26 +383,36 @@ function Elapsed({ since }: { since: number }) {
   return <span className="num">{s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`}</span>;
 }
 
-function CoordinatorChat({ project, accounts, sessionId, messages, thinking, live, onError, reload }: { project: Project; accounts: Account[]; sessionId: string | null; messages: ChatMessage[]; thinking: string | null; live: LiveActivity | null; onError: (e: string) => void; reload: () => void }) {
+function CoordinatorChat({ project, accounts, sessionId, messages, s, tasks, thinking, live, onError, reload }: { project: Project; accounts: Account[]; sessionId: string | null; messages: ChatMessage[]; s: Plexus; tasks: Task[]; thinking: string | null; live: LiveActivity | null; onError: (e: string) => void; reload: () => void }) {
   const [text, setText] = useDraft(sessionId);
-  const box = useRef<HTMLTextAreaElement>(null);
+  const box = useRef<ComposerBox>(null);
+  const area = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const uploads = useUploads(sessionId, onError);
   const [picking, setPicking] = useState(false);
   const closePicker = useCallback(() => setPicking(false), []);
   const opts = useCoordinatorOptions(project, accounts, sessionId, onError, reload, messages.length);
   const follow = useFollow(`${messages.length}:${thinking}:${live?.steps.length}`, sessionId);
+  const slash = useSlashMenu(project.id, 'coordinator', text, setText, box, [...tasks.map(t => ({ id: `T${t.seq}`, label: t.title, kind: 'task' as const })), ...s.requests.map(r => ({ id: `R${r.seq}`, label: r.title, kind: 'request' as const }))]);
   // The checklist of the turn in progress, else of the last answer to your last message.
   const lastUser = messages.findLastIndex(m => m.author === 'user');
   const answered = messages.slice(lastUser + 1).find(m => m.author === 'coordinator')?.meta?.activity as ChatActivity | undefined;
   const plan = thinking ? live?.plan ?? null : answered?.plan ?? null;
   const send = async () => {
+    const chip = slash.chip;
     const t = text.trim();
-    if ((!t && !uploads.items.length) || uploads.busy) return;
+    if ((!t && !uploads.items.length && !chip) || uploads.busy || (chip && chip.kind !== 'ui' && !sessionId)) return;
+    if (chip && uploads.items.length) { onError('Send attached files as a regular message.'); return; }
     try {
       follow.toEnd();
-      await api('POST', `/api/projects/${project.id}/messages`, { text: t, sessionId, attachments: uploads.ids });
-      setText(''); uploads.sent();
+      if (chip?.kind === 'ui') {
+        if (chip.name === 'new') { const c = await s.createSession(); s.setSessionId(c.id); }
+        if (chip.name === 'model') setPicking(true);
+        if (chip.name === 'attach') fileInput.current?.click();
+        if (chip.name === 'help') slash.showHelp();
+      } else if (chip) await sendChatCommand(project.id, sessionId!, { name: chip.name, args: t }, t);
+      else await api('POST', `/api/projects/${project.id}/messages`, { text: t, sessionId, attachments: uploads.ids });
+      setText(''); slash.setChip(null); if (!chip) uploads.sent();
     }
     catch (e: any) { onError(e.message); }
   };
@@ -409,18 +427,19 @@ function CoordinatorChat({ project, accounts, sessionId, messages, thinking, liv
           // Your message, and under it the prompt Plexus turned it into (when that turn's log exists).
           if (m.author === 'user' && typeof m.meta?.promptChars === 'number') return (
             <div key={m.id} className="ask">
-              <div className="msg m-user">{m.text && <div className="msg-text">{m.text}</div>}<MessageAttachments message={m} /></div>
+              <div className="msg m-user">{!!m.meta?.command && <span className="message-command">/{(m.meta.command as { name: string }).name}</span>}{m.text && <Markdown className="msg-text" text={m.text} />}<MessageAttachments message={m} /></div>
               <PromptToggle url={`/api/messages/${m.id}/prompt`} chars={m.meta.promptChars as number} note={m.meta.promptResumed ? 'resumed' : 'new conversation'} />
             </div>
           );
+          if (m.meta?.kind === 'summary') return <div key={m.id} className="chat-summary">Đã tóm tắt{typeof m.meta.tokensBefore === 'number' && typeof m.meta.tokensAfter === 'number' ? ` · ${fmtTokens(m.meta.tokensBefore)} → ${fmtTokens(m.meta.tokensAfter)} tokens` : ''}</div>;
           return (
             <div key={m.id} className={`msg m-${m.author} ${level}`}>
-              <div className="msg-head"><span className="msg-who">{AUTHOR[m.author]}</span><span className="msg-meta num">{clock(m.createdAt)}{m.meta?.account ? ` · ${m.meta.account}` : ''}{m.meta?.model ? ` · ${m.meta.model}` : ''}{m.meta?.tokens ? <> · <Tokens u={m.meta.tokens as TokenUsage} unit /></> : null}</span></div>
+              <div className="msg-head"><span className="msg-who">{AUTHOR[m.author]}</span>{!!m.meta?.command && <span className="message-command">/{(m.meta.command as { name: string }).name}</span>}<span className="msg-meta num">{clock(m.createdAt)}{m.meta?.account ? ` · ${m.meta.account}` : ''}{m.meta?.model ? ` · ${m.meta.model}` : ''}{m.meta?.tokens ? <> · <Tokens u={m.meta.tokens as TokenUsage} unit /></> : null}</span></div>
               {(() => {
                 const a = m.meta?.activity as ChatActivity | undefined;
                 return a?.steps?.length ? <Steps steps={a.steps} /> : a?.tools.length ? <ToolGroup lines={toolLines(a.tools)} /> : null;
               })()}
-              {m.author === 'coordinator' || m.author === 'agent' ? <Markdown className="msg-text" text={m.text} /> : <div className="msg-text">{m.text}</div>}
+              {m.author === 'coordinator' || m.author === 'agent' || m.author === 'user' ? <Markdown className="msg-text" text={m.text} /> : <div className="msg-text">{m.text}</div>}
               {m.author === 'user' && <MessageAttachments message={m} />}
               {Array.isArray(m.meta?.applied) && (m.meta!.applied as string[]).length > 0 && <div className="msg-applied">Applied: {(m.meta!.applied as string[]).join(', ')}</div>}
               {prop && (
@@ -451,16 +470,18 @@ function CoordinatorChat({ project, accounts, sessionId, messages, thinking, liv
       {plan &&<div className="agent-dock"><PlanCard items={plan} live={!!thinking} /></div>}
       <div className="composer" onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={e => { e.preventDefault(); uploads.add(Array.from(e.dataTransfer.files)); }}>
         {picking && <CoordinatorPicker o={opts} accounts={accounts} onClose={closePicker} />}
+        {slash.open && <SlashMenu items={slash.items} selected={slash.selected} choose={slash.choose} />}
         {!!uploads.items.length && <div className="chat-images">{uploads.items.map(x => (
           <div className={`chat-image${x.preview ? '' : ' chat-file'}${x.error ? ' failed' : ''}`} key={x.key} title={x.error ?? `${x.file.name} · ${fmtBytes(x.file.size)}`}>
             {x.preview ? <img src={x.preview} alt={x.file.name} /> : <FileChip name={x.file.name} size={x.file.size} />}
             {x.progress < 1 && !x.error && <div className="upload-progress"><span style={{ width: `${Math.round(x.progress * 100)}%` }} /></div>}
             <button aria-label={`Remove ${x.file.name}`} onClick={() => uploads.remove(x.key)}><Ic i={X} size={14} /></button>
           </div>))}</div>}
-        <ComposerGrip box={box} />
-        <textarea ref={box} value={text} rows={3} placeholder="Message the coordinator" onChange={e => setText(e.target.value)}
-          onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); uploads.add(files); } }}
-          onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
+        <ComposerGrip box={area} />
+        {slash.chip && <button className="slash-chip" onClick={() => { slash.setChip(null); box.current?.focus(); }}>/{slash.chip.name} ×</button>}
+        <MarkdownEditor box={box} area={area} value={text} onChange={setText} onSend={() => { void send(); }} placeholder="Message the coordinator"
+          onKeyDown={slash.onKeyDown} onCursor={slash.onSelect} onFiles={uploads.add}
+          aria={{ role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': slash.open, 'aria-controls': slash.open ? 'slash-commands' : undefined, 'aria-activedescendant': slash.open && slash.items[slash.selected] ? `slash-option-${slash.selected}` : undefined }} />
         <div className="composer-bar">
           <input ref={fileInput} type="file" multiple hidden onChange={e => { uploads.add(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
           <button aria-label="Attach files" title={`Attach files (up to ${MAX_FILES}, ${MAX_FILE_MB} MB each)`} disabled={!sessionId} onClick={() => fileInput.current?.click()}><Ic i={Paperclip} size={16} /></button>
@@ -471,7 +492,7 @@ function CoordinatorChat({ project, accounts, sessionId, messages, thinking, liv
             {opts.summary.effort && <span className="coord-chip-effort">{opts.summary.effort}</span>}
             <Ic i={ChevronDown} size={14} />
           </button>
-          <button className="primary icon-send" disabled={(!text.trim() && !uploads.items.length) || uploads.busy || !sessionId} onClick={send} title={uploads.busy ? 'Waiting for the files to upload' : 'Send (Enter). Shift + Enter for a new line'}><Ic i={ArrowUp} /></button>
+          <button className="primary icon-send" disabled={(!text.trim() && !uploads.items.length && !slash.chip) || uploads.busy || !sessionId} onClick={send} title={uploads.busy ? 'Waiting for the files to upload' : 'Send (Enter, or Ctrl + Enter inside a list or code block). Shift + Enter for a new line'}><Ic i={ArrowUp} /></button>
         </div>
       </div>
     </div>
@@ -679,41 +700,16 @@ function askOf(task: Task, run: RunTurns, ri: number, x: TurnRow, ti: number): s
   return x.resuming ? `Retry on ${run.accountId}, continuing the same conversation` : `Attempt ${ri + 1} on ${run.accountId}`;
 }
 
-type Origin = { title: string; open: () => void } | null;
-
-const FromChat = ({ origin }: { origin: Origin }) => origin && (
-  <span><button className="link-btn" title="Open the chat this came from" onClick={origin.open}>From chat: {origin.title}</button></span>
-);
-
-/** Chat work without a Request can become one: it moves there with its review and fix sub-tasks. */
-function TaskLinks({ task, requests, byId, onOpen, reload, onError }: { task: Task; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; reload: () => void; onError: (e: string) => void }) {
-  const [busy, setBusy] = useState(false);
-  const previous = task.follows.map(id => byId.get(id)).filter((t): t is Task => !!t);
-  const request = requests.find(r => r.id === task.requestId);
-  const standalone = !task.requestId && task.adhoc && !task.parentId;
-  if (!previous.length && !request && !standalone) return null;
-  const promote = () => {
-    setBusy(true);
-    api('POST', `/api/tasks/${task.id}/request`, {}).then(reload).catch(e => onError(e.message)).finally(() => setBusy(false));
-  };
-  return <div className="agent-meta">
-    {previous.length > 0 && <span>Builds on {previous.map(p => <button key={p.id} className="link-btn" onClick={() => onOpen(p.id)}>T{p.seq}</button>)}</span>}
-    {request && <span>Request R{request.seq} · {request.title}</span>}
-    {standalone && <span><button className="link-btn" disabled={busy} title="Move this task into a Request of its own, to add a charter, follow-ups and acceptance" onClick={promote}>Create Request</button></span>}
-  </div>;
-}
-
 /** Work the coordinator did itself: its commit message and the files it changed. There is no agent run to show. */
-function CoordinatorRecord({ task, origin, requests, byId, onOpen, reload, onError }: { task: Task; origin: Origin; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; reload: () => void; onError: (e: string) => void }) {
+function CoordinatorRecord({ task }: { task: Task }) {
   const body = task.description.split(/\r?\n/).slice(1).join('\n').trim();
   return (
     <div className="chat agent">
       <header className="agent-head">
         <div className="agent-title"><Dot state={task.status} /><span className="num">T{task.seq}</span><span className="agent-name" title={task.title}>{task.title}</span></div>
         <div className="agent-meta">
-          <span>Coordinator edit</span><span>{timeAgo(task.updatedAt)}</span><FromChat origin={origin} />
+          <span>Coordinator edit</span><span>{timeAgo(task.updatedAt)}</span>
         </div>
-        <TaskLinks task={task} requests={requests} byId={byId} onOpen={onOpen} reload={reload} onError={onError} />
       </header>
       <div className="stream record">
         {body && <Markdown className="record-body" text={body} />}
@@ -724,10 +720,13 @@ function CoordinatorRecord({ task, origin, requests, byId, onOpen, reload, onErr
   );
 }
 
-function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTick, onError, reload }: { task: Task; origin: Origin; requests: Request[]; byId: Map<string, Task>; onOpen: (id: string) => void; info: TaskModelInfo | undefined; accounts: Account[]; logTick: number; onError: (e: string) => void; reload: () => void }) {
+function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onError, reload }: { task: Task; info: TaskModelInfo | undefined; accounts: Account[]; logTick: number; s: Plexus; tasks: Task[]; onActivate: (id: string) => void; onError: (e: string) => void; reload: () => void }) {
   const [runs, setRuns] = useState<RunTurns[] | null>(null);
   const [text, setText] = useDraft(`task:${task.id}`);
-  const box = useRef<HTMLTextAreaElement>(null);
+  const box = useRef<ComposerBox>(null);
+  const area = useRef<HTMLDivElement>(null);
+  const slash = useSlashMenu(task.projectId, 'agent', text, setText, box, tasks.map(t => ({ id: `T${t.seq}`, label: t.title, kind: 'task' as const })));
+  const fileInput = useRef<HTMLInputElement>(null);
   const [picking, setPicking] = useState(false);
   const closePicker = useCallback(() => setPicking(false), []);
   const catalog = useModels();
@@ -750,11 +749,20 @@ function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTi
   const finished = ['done', 'failed', 'cancelled'].includes(task.status);
   const send = () => {
     const t = text.trim();
-    if (!t) return;
+    if (!t && !slash.chip) return;
     setText('');
     follow.toEnd();
-    const req = finished ? api('POST', `/api/tasks/${task.id}/continue`, { instructions: t }) : api('POST', `/api/tasks/${task.id}/message`, { text: t });
-    req.then(reload).catch(e => { setText(t); onError(e.message); });
+    if (slash.chip?.kind === 'ui') {
+      if (slash.chip.name === 'new') void s.createSession().then(c => { s.setSessionId(c.id); onActivate(COORDINATOR); }).catch(e => onError(e.message));
+      if (slash.chip.name === 'model') setPicking(true);
+      if (slash.chip.name === 'help') slash.showHelp();
+      if (slash.chip.name === 'attach') fileInput.current?.click();
+      slash.setChip(null); return;
+    }
+    const req = slash.chip ? sendAgentCommand(task.id, { name: slash.chip.name, args: t }, t)
+      : finished ? api('POST', `/api/tasks/${task.id}/continue`, { instructions: t }) : api('POST', `/api/tasks/${task.id}/message`, { text: t });
+    const oldChip = slash.chip; slash.setChip(null);
+    req.then(reload).catch(e => { setText(t); slash.setChip(oldChip); onError(e.message); });
   };
   const lastRun = runs?.at(-1);
   const acct = accounts.find(a => a.id === (lastRun?.accountId ?? task.accountId ?? task.lastAccountId));
@@ -789,13 +797,9 @@ function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTi
           {canCancel && <TipButton icon={Square} label="Cancel task" danger onClick={() => void act('cancel')} />}
         </div>
         <div className="agent-meta">
-          <span>{task.role}</span><span>{label(task.status)}</span>
-          {acct && <span>{acct.label || acct.id}</span>}
-          {task.attempts > 1 && <span className="num">attempt {task.attempts}</span>}
-          <FromChat origin={origin} />
+          <span>{task.role}</span>
           {total && <span><TokenStat total={total} runs={(runs ?? []).filter(x => x.usage).length} run={lastRun?.usage} /></span>}
         </div>
-        <TaskLinks task={task} requests={requests} byId={byId} onOpen={onOpen} reload={reload} onError={onError} />
       </header>
 
       <div className="stream" ref={follow.ref} onScroll={follow.onScroll}>
@@ -859,10 +863,14 @@ function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTi
 
       <div className="composer">
         {picking && info && <AgentPicker task={task} info={info} accounts={accounts} catalog={catalog} onError={onError} reload={reload} onClose={closePicker} />}
-        <ComposerGrip box={box} />
-        <textarea ref={box} value={text} rows={3}
+        {slash.open && <SlashMenu items={slash.items} selected={slash.selected} choose={slash.choose} />}
+        <ComposerGrip box={area} />
+        <input ref={fileInput} type="file" hidden onChange={e => { if (e.target.files?.length) onError('File attachments are not supported in agent chat yet.'); e.target.value = ''; }} />
+        {slash.chip && <button className="slash-chip" onClick={() => { slash.setChip(null); box.current?.focus(); }}>/{slash.chip.name} ×</button>}
+        <MarkdownEditor box={box} area={area} value={text} onChange={setText} onSend={send}
           placeholder={finished ? 'More work or a question for this agent (it continues its own conversation)' : task.status === 'blocked' ? 'Answer the agent, it waits for this' : 'Message for this agent, delivered with its next run'}
-          onChange={e => setText(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
+          onKeyDown={slash.onKeyDown} onCursor={slash.onSelect}
+          aria={{ role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': slash.open, 'aria-controls': slash.open ? 'slash-commands' : undefined, 'aria-activedescendant': slash.open && slash.items[slash.selected] ? `slash-option-${slash.selected}` : undefined }} />
         <div className="composer-bar">
           <button className="coord-chip" aria-expanded={picking} disabled={!info?.editable} onClick={() => setPicking(v => !v)} title={chipTitle}>
             <span className="coord-chip-acct">{chipAcct}</span>
@@ -870,8 +878,8 @@ function AgentChat({ task, origin, requests, byId, onOpen, info, accounts, logTi
             {sm.effort && <span className="coord-chip-effort">{sm.effort}</span>}
             <Ic i={ChevronDown} size={14} />
           </button>
-          <button className="primary icon-send" disabled={!text.trim()} onClick={send}
-            title={finished ? 'Continue this agent (Enter). Shift + Enter for a new line' : 'Send (Enter). Shift + Enter for a new line'}><Ic i={ArrowUp} /></button>
+          <button className="primary icon-send" disabled={!text.trim() && !slash.chip} onClick={send}
+            title={finished ? 'Continue this agent (Enter, or Ctrl + Enter inside a list or code block). Shift + Enter for a new line' : 'Send (Enter, or Ctrl + Enter inside a list or code block). Shift + Enter for a new line'}><Ic i={ArrowUp} /></button>
         </div>
       </div>
     </div>

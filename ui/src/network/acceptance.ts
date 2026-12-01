@@ -21,6 +21,7 @@ export function acceptanceActions(request: Pick<Request, 'stage' | 'status' | 'o
     verify: open && charter && (!request.stage || ['open', 'ready', 'verifying'].includes(request.stage)),
     verifying: request.stage === 'verifying',
     decide: open && request.stage === 'awaiting',
+    done: open && request.stage !== 'accepted',
   };
 }
 

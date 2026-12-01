@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { acceptRequest, clock, rejectRequest, requestReviews, verifyRequest } from '../api.ts';
+import { acceptRequest, clock, rejectRequest, requestReviews } from '../api.ts';
 import { Markdown } from '../markdown.tsx';
 import type { Request, RequestReview } from '../types.ts';
 import { acceptanceActions, criterionOutcome, requestStageLabel, reviewVerdict } from './acceptance.ts';
@@ -42,7 +42,6 @@ export function AcceptanceSection({ request, onError }: { request: Request; onEr
   </>;
   return <section className="request-acceptance" aria-label="Acceptance" aria-busy={busy || loading}>
     <div className="lane-charter-head"><strong>Acceptance</strong><span className="muted">{requestStageLabel(request.stage) ?? 'Open'}</span></div>
-    {actions.verify && <button disabled={busy || actions.verifying} onClick={() => void act(() => verifyRequest(request.id))}>{actions.verifying ? 'Verifying…' : 'Verify'}</button>}
     {actions.decide && <>
       <div className="acceptance-actions">
         <button className="primary" disabled={busy || loading || !!loadError} onClick={() => void act(() => acceptRequest(request.id))}>Accept</button>

@@ -108,6 +108,7 @@ const MIGRATIONS: string[] = [
   `CREATE TABLE request_leads (
      request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,
      seen TEXT NOT NULL DEFAULT '[]', held TEXT);`,
+  `ALTER TABLE tasks ADD COLUMN skills TEXT NOT NULL DEFAULT '[]';`,
 ];
 
 export function getDb(): DatabaseSync {
