@@ -46,7 +46,8 @@ const help = `plexus — autonomous multi-agent development system
   plexus tasks <project>                          task list
   plexus log <task-id>                            log of the latest run
   plexus chat <project> "message"                 talk to the coordinator
-  plexus watch <project>                          follow the chat and events`;
+  plexus watch <project>                          follow the chat and events
+  plexus audit [--since 2026-12-01] [--json file] token and time audit of what Plexus ran (no daemon needed)`;
 
 switch (cmd) {
   case 'daemon': {
@@ -54,6 +55,16 @@ switch (cmd) {
     const d = await startDaemon();
     const stop = async () => { await d.shutdown(); process.exit(0); };
     process.on('SIGINT', stop); process.on('SIGTERM', stop);
+    break;
+  }
+  case 'audit': {
+    const { collectAudit, formatAudit } = await import('../server/audit.ts');
+    const report = collectAudit(paths.home, typeof flags.since === 'string' ? new Date(flags.since).toISOString() : null);
+    if (typeof flags.json === 'string') {
+      const { writeFileSync } = await import('node:fs');
+      writeFileSync(resolve(flags.json), JSON.stringify(report, null, 2));
+    }
+    console.log(formatAudit(report));
     break;
   }
   case 'shutdown': {

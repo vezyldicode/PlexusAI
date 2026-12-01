@@ -18,7 +18,7 @@ import { changedLines, deleteBranchIfMerged, git, hasCommitsAhead, pruneTaskBran
 import { baseRef, commitsSince, conflictNotice, FOLDER_SYNC_BRANCH, mergeIntoBase, onFolderConflict, prepareProjectRepo, type MergeOutcome, type SyncResult } from './checkout.ts';
 import { CONTEXT_DIR } from './context.ts';
 import { branchFiles, inferFollows, mergeHistory } from './follows.ts';
-import { running, runAttempt, writesCode, type AttemptOutcome } from './worker.ts';
+import { laneLimits, running, runAttempt, writesCode, type AttemptOutcome } from './worker.ts';
 import { ignoredPolicy, syncIgnoredBack, untrackIgnored } from './worktree-setup.ts';
 import { appConfig } from './config.ts';
 import { attachmentNote, copyTaskAttachments, validateTaskAttachments } from './attachments.ts';
@@ -59,9 +59,30 @@ export function scanDocs(root: string): { files: string[]; chars: number } {
 const minGoalChars = () => appConfig().minGoalChars;
 const minDocChars = () => appConfig().minDocChars;
 
+/** Kinds whose runs are long (a whole request, a design, a plan): they avoid starting on an account about to run out. */
+const LARGE_KINDS = new Set(['solo', 'architect', 'plan']);
+
+/**
+ * A task stopped by the quota of the account that holds its conversation waits for that account when it resets soon (Settings
+ * → quotaWaitResumeMin): continuing there reads the conversation from the provider's cache, another account starts cold
+ * (2.46M W of the audited runs were such cold restarts and runs cut by the quota).
+ */
+export function waitsForQuotaReset(t: Task, accounts: Account[], at = Date.now()): boolean {
+  if (t.status !== 'interrupted' || !t.cliSessionId || !t.cliAccountId) return false;
+  const holder = accounts.find(a => a.id === t.cliAccountId);
+  if (!holder?.enabled || holder.state !== 'limited' || !holder.cooldownUntil) return false;
+  const resetAt = Date.parse(holder.cooldownUntil);
+  if (!(resetAt > at) || resetAt - at > appConfig().quotaWaitResumeMin * 60_000) return false;
+  // Still worth resuming at the reset: not larger than a fresh start, and cached or small by then.
+  const l = laneLimits();
+  const idle = t.cliUsedAt ? resetAt - Date.parse(t.cliUsedAt) : 0;
+  return t.cliCtxTokens <= l.ctxMax && (idle <= l.idleMaxMs || t.cliCtxTokens <= l.coldCtxMax);
+}
+
 export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccounts(), projectTasks?: Task[]): Account | null {
   const role = getRole(t.role);
   const nowIso = now();
+  if (waitsForQuotaReset(t, accounts)) return null;
   let cands = accounts.filter(a => a.enabled && !UNAVAILABLE.has(a.state) && (a.running ?? 0) < a.maxConcurrency
     && (!a.cooldownUntil || a.cooldownUntil <= nowIso));
   // A pinned task runs on its account whenever that one can run; otherwise any other account takes over (below).
@@ -87,6 +108,9 @@ export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccou
   if (!cands.length) return null;
   const used = (a: Account) => Math.max(a.quota?.primary?.usedPercent ?? 0, a.quota?.secondary?.usedPercent ?? 0);
   const stateRank = (a: Account) => (a.state === 'ok' ? 0 : a.state === 'unknown' ? 1 : 2); // warning last
+  // A long run started on an account with little of its 5-hour window left is likely cut off midway and restarted cold.
+  const reserve = LARGE_KINDS.has(t.kind) ? appConfig().quotaReservePct : 0;
+  const short = (a: Account) => Number(reserve > 0 && (a.quota?.primary?.usedPercent ?? 0) >= 100 - reserve);
   const prefIdx = (a: Account) => { const i = role.providers.indexOf(a.provider); return i < 0 ? 99 : i; };
   const strategy = p.settings.quotaStrategy;
   // Stay on the account that holds the context: retries and fixes/merges go back to the author (its CLI conversation
@@ -96,6 +120,7 @@ export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccou
     : t.status === 'interrupted' || t.kind === 'fix' || t.kind === 'integrate' ? t.lastAccountId : null);
   return cands.sort((a, b) =>
     stateRank(a) - stateRank(b)
+    || short(a) - short(b)
     || (INDEPENDENT_KINDS.has(t.kind) && author ? Number(a.provider === author.provider) - Number(b.provider === author.provider) : 0)
     || (preferred ? Number(b.id === preferred) - Number(a.id === preferred) : 0)
     || prefIdx(a) - prefIdx(b)
@@ -113,6 +138,7 @@ export class Orchestrator {
   private mergeLocks = new Map<string, Promise<unknown>>();
   private lastNoAccountNotice = new Map<string, number>();
   private pinNotified = new Set<string>();
+  private resetNotified = new Set<string>();
   /** Outcomes being post-processed per project; phase transitions wait for them (avoids double finish). */
   private processing = new Map<string, number>();
 
@@ -471,6 +497,14 @@ export class Orchestrator {
       if (a && t.pinnedAccountId && a.id !== t.pinnedAccountId && !this.pinNotified.has(t.id)) {
         this.pinNotified.add(t.id);
         postMessage(p.id, 'system', `${shortId(t)} is pinned to ${t.pinnedAccountId}, which cannot run now; ${a.label || a.id} continues it.`, { taskId: t.id, level: 'handoff' });
+      }
+      if (!a && waitsForQuotaReset(t, accounts)) {
+        if (!this.resetNotified.has(t.id)) {
+          this.resetNotified.add(t.id);
+          const holder = accounts.find(x => x.id === t.cliAccountId)!;
+          postMessage(p.id, 'system', `${shortId(t)} waits for ${holder.label || holder.id} to reset (${new Date(holder.cooldownUntil!).toLocaleTimeString()}): its conversation is cached there, so continuing it there is cheaper than starting over on another account.`, { taskId: t.id, level: 'handoff' });
+        }
+        continue;
       }
       if (!a) {
         noAccount++;

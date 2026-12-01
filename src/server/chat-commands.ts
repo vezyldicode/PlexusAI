@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { CoordinatorAction } from '../shared/types.ts';
 import { listSkills, parseFrontmatter } from './skills.ts';
 import { mustProject, postMessage } from './projects.ts';
-import { applyActions, compactChat, clearChat, chatContext } from './coordinator.ts';
+import { applyActions, compactChat, clearChat, chatContext, statusDigest } from './coordinator.ts';
 import { orchestrator } from './orchestrator.ts';
 import { findTask } from './tasks.ts';
 
@@ -19,6 +19,8 @@ const builtins: Entry[] = [
   { name: 'compact', kind: 'context', description: 'Summarize chat and start a fresh provider session', argHint: '[focus]', args: 'text' },
   { name: 'clear', kind: 'context', description: 'Start a fresh chat context', argHint: '' },
   { name: 'context', kind: 'context', description: 'Show context usage', argHint: '', agent: true },
+  // Answered by Plexus from its own state, without a model call (a status question costs the coordinator a whole turn).
+  { name: 'status', kind: 'context', description: 'Show tasks, accounts and recent events (no model call)', argHint: '' },
   ...['plan', 'review', 'fix'].map(name => ({ name, kind: 'template' as const, description: `${name} the requested work`, argHint: '<instructions>', args: 'text' as const, body: `${name[0].toUpperCase()}${name.slice(1)} the following work:\n\n$ARGUMENTS`, agent: true })),
 ];
 
@@ -61,6 +63,12 @@ export async function dispatchChatCommand(projectId: string, sessionId: string, 
   else if (name === 'context') {
     const ctx = chatContext(projectId, sessionId);
     result = taskId ? `Agent context: ${findTask(projectId, taskId)!.cliCtxTokens ?? 0} tokens.` : `Chat context: ${ctx.lastCtx} / ${ctx.maxTokens} tokens.`;
+  }
+  else if (name === 'status') {
+    const p = mustProject(projectId);
+    const d = statusDigest(projectId, null, sessionId);
+    result = [`${p.name} · ${p.status} · phase ${p.phase} · ${d.counts}`, d.requests && `Requests\n${d.requests}`,
+      `Tasks\n${d.tasks}`, `Accounts\n${d.accounts}`, `Recent events\n${d.events}`].filter(Boolean).join('\n\n');
   }
   else {
     let action: CoordinatorAction;

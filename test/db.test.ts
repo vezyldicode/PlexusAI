@@ -23,11 +23,12 @@ test('request migration preserves populated legacy tasks and sessions without ba
   legacy.exec(`ALTER TABLE tasks DROP COLUMN request_id;
     ALTER TABLE tasks DROP COLUMN follows;
     ALTER TABLE tasks DROP COLUMN skills;
+    ALTER TABLE tasks DROP COLUMN context;
     ALTER TABLE chat_sessions DROP COLUMN request_id;
     DROP TABLE request_reviews;
     DROP TABLE request_leads;
     DROP TABLE requests;`);
-  legacy.prepare('UPDATE schema_version SET v = ?').run(version - 5);
+  legacy.prepare('UPDATE schema_version SET v = ?').run(version - 6);
   legacy.close();
   try {
     const db = getDb();

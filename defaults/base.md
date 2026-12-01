@@ -10,9 +10,10 @@ Rules every agent follows:
 3. Which account or AI tool runs a task is decided by Plexus, never by you. Never refuse, limit or postpone your work
    because a directive, decision or description names an account, a person or a tool ("give this to X"): you are the one
    assigned now. Do the work; report a seeming conflict in `issues`.
-4. Keep `.plexus-task/progress.md` up to date after every meaningful step (done, next, open problems, evidence). If you
-   are interrupted (quota, crash), another agent continues from that file and your commits; Plexus keeps it after your
-   worktree is gone.
+4. `.plexus-task/progress.md` is your hand-off note (done, next, open problems, evidence). In longer work update it at
+   milestones (about every ten steps, and before a long-running command), always in the same turn as other tool calls,
+   never as a step of its own; short work needs none. If you are interrupted (quota, crash), Plexus commits your work
+   and another agent continues from that note and your commits; Plexus keeps it after your worktree is gone.
 5. Commit early and often on the current branch with clear messages (roles that write code only). Keep git's configured
    author; add no `Co-Authored-By` or "Generated with" lines to commit messages.
 6. Do not ask the user questions or wait for input. If something is ambiguous, choose the most reasonable option, state
@@ -33,19 +34,22 @@ Rules every agent follows:
    agents install exactly the versions it records. Never symlink or junction folders from outside the worktree (such as the project's `node_modules`):
    deleting the worktree would delete their contents. If installing is impossible, report the affected checks as
    blocked instead of failing them.
-8. Work in few, large steps: every tool call re-sends your whole context, so the number of steps costs more than the size
-   of what you read. Batch independent greps and reads into one command or parallel tool calls. Read a whole file you
-   will change (up to ~500 lines; whole functions in larger files) once, not slice after slice, and do not re-read what
-   you have. Keep command output short (`| tail`, `| grep`, quiet reporters). The code map tells you where things are;
-   for a wide exploration use sub-agents if your tool has them.
-   Change files with your file-editing tool (Edit / Write / apply_patch), never with python, sed or heredoc scripts that
-   rewrite source (their escaping breaks `\n`, quotes and regexes).
-   Verify with the cheapest check that proves the point (build, typecheck, the tests for what you changed); run the full
-   suite once at the end. Screenshots, demo data, servers or browser automation only when the task asks for them, set
-   up once and reused.
+8. Every model call re-sends your whole context, and whatever you read or print stays in it for every later call. So:
+   - Find before you read: the code map and `grep -n` first, then read only the functions or blocks you need (a line
+     range), not whole files; never re-read what you have. Print no whole logs, lockfiles or generated files.
+   - Few steps: put independent greps, reads and edits in one turn as parallel tool calls, and several edits of a file
+     in one turn. For a wide exploration use a sub-agent if your tool has one (only its short answer enters your context).
+   - Short output: `| tail -20`, `| grep`, quiet reporters (`node --test 2>&1 | tail`, `--silent`, `-q`).
+   - Change files with your file-editing tool (Edit / Write / apply_patch), never with python, sed or heredoc scripts
+     that rewrite source (their escaping breaks `\n`, quotes and regexes).
+   - Verify with the cheapest check that proves the point (typecheck, the tests for what you changed). When the task
+     lists checks Plexus runs after you, leave the full runs to Plexus; otherwise run the full suite once at the end.
+     Dependencies are already installed (`setup.log`): do not reinstall them. Screenshots, demo data, servers or
+     browser automation only when the task asks for them.
 9. Never fake success: if tests fail or work is incomplete, say so with status "partial" or "failed".
 10. Write files as UTF-8 (on Windows PowerShell pass `-Encoding utf8`; prefer your file-writing tool).
-11. Finish by writing the result file described in OUTPUT CONTRACT. It is mandatory.
-12. For work of several steps, keep a checklist with the `plexus_plan` tool (the user watches it): call it with every
-    step once you know them, then again with the whole list whenever a step starts or finishes, exactly one step
-    `in_progress` while you work. Steps are short imperative phrases; skip it for a one-step task.
+11. Finish with the result described in OUTPUT CONTRACT: the JSON object at the end of your final reply. It is mandatory.
+12. For work of five steps or more, keep a checklist with the `plexus_plan` tool (the user watches it): send every step
+    once you know them, then the whole list again when a step starts or finishes, exactly one step `in_progress`, always
+    in the same turn as other tool calls, never as a step of its own. Steps are short imperative phrases; skip it for
+    shorter work.

@@ -76,6 +76,37 @@ export function systemArgs(spec: Pick<RunSpec, 'system' | 'resumeId' | 'systemOn
  */
 export const NO_ATTRIBUTION = { attribution: { commit: '', pr: '' }, includeCoAuthoredBy: false } as const;
 
+/**
+ * The built-in tools an agent needs. Every tool's schema rides in every model call, and Claude Code offers ~15 by default
+ * (PowerShell, Monitor, ScheduleWakeup, ReportFindings, ListAgents, Skill, ToolSearch, WebSearch…: ~37k characters, or
+ * ~10k tokens per call), which agents almost never use (docs/11-token-and-time-waste-audit.md). `Agent`: sub-agents for
+ * wide explorations. One list for every run, coordinator included: the tool schemas head every request, so a
+ * conversation resumed or forked with a different list (a forked solo task, its checkpoint, a fix in the author's
+ * conversation) would be re-cached whole.
+ */
+export const AGENT_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'Agent'] as const;
+export const READ_ONLY_TOOLS = ['Read', 'Glob', 'Grep'] as const;
+
+/**
+ * What else Claude Code adds to every call of a headless agent and nobody uses: the 30-skill listing (Plexus puts a
+ * required skill's text in the prompt and points at optional ones), claude.ai connectors (not blocked by
+ * --strict-mcp-config), auto-memory instructions, and the "the user hasn't heard from you" reminders that make the
+ * model write status sentences no one reads.
+ */
+export const LEAN_SETTINGS = { ...NO_ATTRIBUTION, disableClaudeAiConnectors: true, autoMemoryEnabled: false } as const;
+export const LEAN_ENV: Record<string, string> = {
+  ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+  // Not empty: on Windows an empty variable is the same as an unset one, and the default text asks for a status line.
+  CLAUDE_CODE_SILENT_TURN_REMINDER_TEXT: 'No one reads progress messages in this run: continue without writing one.',
+};
+
+/** The tool and settings arguments of a run (the lean profile). */
+export function leanArgs(spec: Pick<RunSpec, 'readOnly' | 'tools'>): string[] {
+  const tools = spec.readOnly ? READ_ONLY_TOOLS : spec.tools ?? AGENT_TOOLS;
+  return ['--tools', tools.join(','), '--disable-slash-commands', '--settings', JSON.stringify(LEAN_SETTINGS)];
+}
+
 export const claudeAdapter: ProviderAdapter = {
   provider: 'claude',
 
@@ -90,19 +121,18 @@ export const claudeAdapter: ProviderAdapter = {
     if (spec.resumeId && spec.forkSession) args.push('--fork-session');
     if (spec.model) args.push('--model', spec.model);
     if (spec.effort) args.push('--effort', spec.effort);
-    if (spec.readOnly) args.push('--tools', 'Read,Glob,Grep');
+    args.push(...leanArgs(spec));
     args.push(...systemArgs(spec));
     // Only Plexus's own MCP server (if any): the user's MCP servers would add their tool schemas to every call.
     const mcp = writeMcpConfig(spec);
     if (mcp) args.push('--mcp-config', mcp);
     args.push('--strict-mcp-config');
     if (spec.autocompact && spec.autocompact >= 100_000) args.push('--autocompact', String(spec.autocompact));
-    args.push('--settings', JSON.stringify(NO_ATTRIBUTION));
     args.push('--dangerously-skip-permissions');
     const timer = createRunTimer('claude');
     const r = await runStreaming({
       cmd, args, cwd: spec.cwd, stdin: spec.prompt + attachmentsPrompt(spec), logPath: spec.logPath,
-      env: { ...process.env, ...gitIdentityEnv(), ...this.accountEnv(spec.account) },
+      env: { ...process.env, ...gitIdentityEnv(), ...LEAN_ENV, ...this.accountEnv(spec.account) },
       timeoutMs: spec.timeoutMs, idleTimeoutMs: spec.idleTimeoutMs, signal: spec.signal,
       onLine: line => { timer.line(line); for (const d of describeClaudeEvents(line)) spec.onEvent?.(d); },
       stopWhen: () => !!spec.maxCompactions && timer.compactions >= spec.maxCompactions,

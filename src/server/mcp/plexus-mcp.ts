@@ -86,8 +86,11 @@ const all: Tool[] = [
   },
 ];
 
-const only = (process.env.PLEXUS_TOOLS ?? '').split(',').map(x => x.trim()).filter(Boolean);
+const list = (v: string | undefined) => (v ?? '').split(',').map(x => x.trim()).filter(Boolean);
+const only = list(process.env.PLEXUS_TOOLS);
 const tools = only.length ? all.filter(t => only.includes(t.name)) : all;
+// PLEXUS_CALLABLE: the tools that may be called (the rest is listed only, see forkedTaskMcp in spec.ts).
+const callable = list(process.env.PLEXUS_CALLABLE);
 
 const send = (msg: unknown) => process.stdout.write(JSON.stringify(msg) + '\n');
 const reply = (id: unknown, result: unknown) => send({ jsonrpc: '2.0', id, result });
@@ -104,6 +107,9 @@ async function handle(m: any) {
     case 'tools/call': {
       const t = tools.find(x => x.name === params?.name);
       if (!t) return fail(id, -32602, `unknown tool ${params?.name}`);
+      if (callable.length && !callable.includes(t.name)) {
+        return reply(id, { content: [{ type: 'text', text: `${t.name} is the coordinator's tool; as an agent you can use only ${callable.join(', ')}.` }], isError: true });
+      }
       try { return reply(id, { content: [{ type: 'text', text: await t.call(params?.arguments ?? {}) }] }); }
       catch (e: any) { return reply(id, { content: [{ type: 'text', text: `Error: ${e?.message ?? e}` }], isError: true }); }
     }

@@ -1,0 +1,12 @@
+[
+  { "id": "t01-typo", "size": "tiny", "prompt": "Sửa lỗi chính tả: \"Quanity\" trong thông báo lỗi của cart và \"recieve\" trong README." },
+  { "id": "t02-discount-bug", "size": "small", "prompt": "Tổng tiền sai khi dùng mã FIVEOFF: giỏ có một món 100$ thì phải trả $102.60 (giảm trước rồi mới tính thuế 8%) nhưng đang ra $103.00. Sửa lỗi này." },
+  { "id": "t03-negative-money", "size": "tiny", "prompt": "formatMoney(-150) đang trả về \"$-1.50\", phải là \"-$1.50\". Sửa giúp tôi." },
+  { "id": "t04-report-json", "size": "small", "prompt": "Thêm cờ --json cho lệnh report của CLI: in ra JSON gồm lines (sku, qty, price, amount), subtotal, discount, tax, total (đều là cent). Không có cờ thì vẫn in bảng như cũ." },
+  { "id": "t05-release-guard", "size": "small", "prompt": "Inventory.release cho phép trả lại nhiều hơn số đã giữ chỗ nên số reserved bị âm. Hãy để nó ném RangeError (thông báo có tên sku) khi trả lại nhiều hơn số đang giữ." },
+  { "id": "t06-rename", "size": "small", "prompt": "Đổi tên phương thức calcSubtotal thành subtotal trong toàn bộ code và test. Không giữ tên cũ." },
+  { "id": "t07-report-test", "size": "small", "prompt": "Viết test cho renderReport, kiểm tra rằng các cột tiền (PRICE, AMOUNT và các dòng Subtotal/Tax/Total) được căn phải cùng một độ rộng. Không sửa src." },
+  { "id": "t08-code-expiry", "size": "medium", "prompt": "Mã giảm giá cần có hạn dùng: mỗi mã có thể có trường expires dạng 'YYYY-MM-DD' (hết hạn sau ngày đó). applyCode(code, now = new Date()) phải ném lỗi có chữ \"expired\" khi mã đã hết hạn. Mã không có expires thì dùng mãi. Thêm test." },
+  { "id": "t09-question", "size": "question", "prompt": "Thuế mặc định là bao nhiêu phần trăm và được tính ở hàm nào? Chỉ trả lời, không sửa gì." },
+  { "id": "t10-eur", "size": "medium", "prompt": "Hỗ trợ hiển thị tiền EUR: formatMoney(cents, { currency: 'EUR' }) cho ra dạng \"1,50 €\" (số âm là \"-1,50 €\"); mặc định vẫn là USD như cũ. renderReport(cart, { currency }) và lệnh `report --currency EUR` của CLI dùng định dạng đó. Thêm test." }
+]

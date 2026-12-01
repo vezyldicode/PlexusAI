@@ -55,14 +55,16 @@ ${CODEMAP},
 function outputContract(t: Pick<Task, 'kind' | 'requestId'>): string {
   const extra = t.kind === 'evaluate' && t.requestId ? EVALUATION.replace('"AC1"', '"D1"') :
     t.kind === 'plan' && t.requestId ? `${PLAN_TASKS}\nUse D1..Dn for ac_ids. Escalate instead of planning unsafe work with:\n${KIND_FIELDS.checkpoint}` : KIND_FIELDS[t.kind];
+  // The result travels in the final reply only: writing it to a file as well cost a whole model call on the full context
+  // per task, and the JSON twice in output tokens (docs/11-token-and-time-waste-audit.md). RESULT_FILE is still read
+  // when an agent writes it.
   return `# OUTPUT CONTRACT
-When finished, write this JSON object to \`${RESULT_FILE}\` (create the folder if needed; it is git-ignored; UTF-8):
+When finished, end your final reply with this JSON object in a \`\`\`json block (no file needed; Plexus reads your reply):
 {
 ${COMMON_FIELDS}${extra ? ',\n' + extra : ''}
 }
-Omit empty arrays if you like. After writing the file, end your reply with the same JSON in a \`\`\`json block.
-Keep these exact field names and types. A copy of this contract is in \`${CONTRACT_FILE}\`: if your context was
-compacted, read that file again before you write the result.`;
+Omit empty arrays if you like. Keep these exact field names and types. A copy of this contract is in
+\`${CONTRACT_FILE}\`: if your context was compacted, read that file again before you finish.`;
 }
 
 /** Text of the contract file written into the worktree (see CONTRACT_FILE). */
@@ -105,6 +107,25 @@ then continue from there. Do not redo finished work. You are now running as acco
 ${head(progress, 6_000) || '(empty)'}`;
 }
 
+/** What Plexus prepared for a run besides the task: code it read for the agent, and the checks it runs afterwards. */
+export interface TaskExtras { pack?: string; checks?: string[] }
+
+/** The code the coordinator pointed at, read by Plexus (no tool calls, and no chat carried along). */
+function packSection(x: TaskExtras): string {
+  return x.pack ? `# CODE CONTEXT (read for you by Plexus from your branch; line numbers are not part of the files)
+The coordinator found that this work concerns the code below. Do not read these lines again; read more only where needed.
+
+${x.pack}` : '';
+}
+
+/** The checks Plexus runs when the agent finishes: it runs them in full, so the agent does not. */
+function checksSection(x: TaskExtras): string {
+  return x.checks?.length ? `## Checks Plexus runs after you finish
+When you end your turn, Plexus runs these itself and sends you any failure to fix in this conversation:
+${x.checks.map(c => `- \`${c}\``).join('\n')}
+So do not run them in full yourself: run only the tests for what you changed (one test file, a filter), then finish.` : '';
+}
+
 const DECISION_SCOPE = `In \`decisions\`, give \`paths\` and/or \`ac_ids\` when a decision only concerns some files or criteria: agents see the full text of a decision only when it concerns their task.`;
 
 const metaBlock = (role: Role, t: Task) => `<!-- plexus-meta\nrole: ${role.name}\nkind: ${t.kind}\ntask_id: ${shortId(t)}\nresult_file: ${RESULT_FILE}\n-->`;
@@ -114,7 +135,7 @@ const metaBlock = (role: Role, t: Task) => `<!-- plexus-meta\nrole: ${role.name}
  * system prompt where it is cached across tasks (Claude: --append-system-prompt-file); providers without that get it
  * at the head of the prompt. `prompt`: project context, then the task-specific parts, the meta block last.
  */
-export function buildTaskParts(p: Project, t: Task, role: Role, account: Account, progress: string, skills: string[]): { system: string; prompt: string } {
+export function buildTaskParts(p: Project, t: Task, role: Role, account: Account, progress: string, skills: string[], extras: TaskExtras = {}): { system: string; prompt: string } {
   const ctx = projectContext(p, profileFor(t), t);
   const scope = t.kind === 'evaluate' && t.requestId
     ? '\nFor this Request, grade only its numbered D criteria. Use the project goal and recorded decisions to check alignment. Describe conflicts, how to try the result, and limitations in the report.'
@@ -124,11 +145,13 @@ export function buildTaskParts(p: Project, t: Task, role: Role, account: Account
   const prompt = [
     ctx.shared,
     requestSection(t),
-    optionalSkills.length ? `# SKILLS\nThese skills are installed in this repository (.claude/skills or .agents/skills); use them when relevant: ${optionalSkills.join(', ')}` : '',
+    optionalSkills.length ? `# SKILLS\nThese skills are installed in this repository; when one is relevant, read its \`.claude/skills/<name>/SKILL.md\` (or \`.agents/skills/<name>/SKILL.md\`) and follow it: ${optionalSkills.join(', ')}` : '',
     requiredSkillPrompt(t.skills ?? []),
     ctx.task ? `# PROJECT CONTEXT FOR THIS TASK\n${ctx.task}` : '',
     laneNotes(p, t),
+    packSection(extras),
     taskSection(p, t),
+    checksSection(extras),
     inboxSection(t),
     continuationSection(t, account, progress),
     `${outputContract(t)}\n${DECISION_SCOPE}`,
@@ -184,7 +207,7 @@ function newDecisions(p: Project, since: string | null): string {
  * memory, messages and the output contract are sent. This is what makes a fix after review, a retry, a gap round or a
  * follow-up given to the same agent cheap.
  */
-export function buildResumePrompt(p: Project, t: Task, role: Role, progress: string): string {
+export function buildResumePrompt(p: Project, t: Task, role: Role, progress: string, extras: TaskExtras = {}): string {
   const directives = resumeDirectives(p, t);
   const again = t.attempts > 0 || !!t.error;
   const how = again
@@ -205,7 +228,9 @@ unfinished earlier work unless the message asks for it.`
     requiredSkillPrompt(t.skills ?? []),
     t.role === 'lead' ? requestSection(t) : resumeRequest(t),
     newDecisions(p, t.cliUsedAt),
+    packSection(extras),
     taskSection(p, t),
+    checksSection(extras),
     inboxSection(t),
     again && progress.trim() ? `## Current ${PROGRESS_FILE}\n${head(progress, 3_000)}` : '',
     `${outputContract(t)}\n${DECISION_SCOPE}`,
@@ -218,7 +243,7 @@ unfinished earlier work unless the message asks for it.`
  * the request with the user, so the agent starts with that knowledge. Its rules and role were not in that conversation
  * (the coordinator has its own), so they come here, with the task and the output contract; the project context does not.
  */
-export function buildForkPrompt(p: Project, t: Task, role: Role, system: string): string {
+export function buildForkPrompt(p: Project, t: Task, role: Role, system: string, extras: TaskExtras = {}): string {
   // The coordinator's directives are in the conversation above; an agent follows only its own (they replace those).
   const directives = directivesFor(p, readerOf(t));
   return [
@@ -232,11 +257,38 @@ not yours to edit. Use what you already learned above (files, causes, decisions)
     requiredSkillPrompt(t.skills ?? []),
     `## Directives from the user for you (must be followed; they replace any directives in the conversation above)\n${directives || '(none)'}`,
     requestSection(t),
+    packSection(extras),
     taskSection(p, t),
+    checksSection(extras),
     inboxSection(t),
     `${outputContract(t)}\n${DECISION_SCOPE}`,
     metaBlock(role, t),
   ].filter(Boolean).join('\n\n');
+}
+
+/**
+ * The turn Plexus sends when a run ended without a readable result: one short reply in the same conversation (its
+ * context is cached), instead of a new attempt that would redo or re-check the work.
+ */
+export function buildResultPrompt(t: Task, role: Role): string {
+  return `# RESULT MISSING
+Your last reply did not end with the result JSON of the OUTPUT CONTRACT. Do no more work: reply now with only that JSON
+object in a \`\`\`json block, describing the work you just did (read \`${CONTRACT_FILE}\` if you need the fields).
+
+${metaBlock(role, t)}`;
+}
+
+/** The turn Plexus sends when its own checks fail after the agent finished: only the failures, in the same conversation. */
+export function buildChecksFailedPrompt(t: Task, role: Role, failures: { command: string; summary: string }[], round: number, rounds: number): string {
+  return `# CHECKS FAILED (round ${round} of ${rounds})
+Plexus ran the project's checks on your work and these failed:
+
+${failures.map(f => `## \`${f.command}\`\n\`\`\`\n${f.summary}\n\`\`\``).join('\n\n')}
+
+Fix the cause (or, if a failure is not caused by your change and cannot be fixed within this task, say so in \`issues\`),
+commit, and end your reply with the result JSON of the OUTPUT CONTRACT again. Plexus runs the checks again afterwards.
+
+${metaBlock(role, t)}`;
 }
 
 /** The turn Plexus sends after stopping a run whose context was compacted too often: checkpoint, report, stop. */
@@ -248,8 +300,9 @@ Do not start anything new. Now, in a few steps:
 1. Make sure what you have is committed (finish or revert a half-done edit so the branch builds; run only the quick tests
    that cover what you changed).
 2. Update \`${PROGRESS_FILE}\`: what is done, what is left, where you stopped.
-3. Write \`${RESULT_FILE}\` with status "partial" (or "done" if it is in fact done): what you did, and the remaining work
-   as \`follow_up_tasks\` (each a coherent slice with its files)${rest}. End your reply with the same JSON.
+3. End your reply with the result JSON of the OUTPUT CONTRACT (\`${CONTRACT_FILE}\`) with status "partial" (or "done" if
+   it is in fact done): what you did, and the remaining work as \`follow_up_tasks\` (each a coherent slice with its
+   files)${rest}.
 
 ${metaBlock(role, t)}`;
 }
@@ -278,8 +331,11 @@ function coordinatorGuide(p: Project, tools: boolean): string {
 - Doing it yourself: plexus_main_begin first (it holds merges back so you never edit the main checkout while a task
   merges), edit, then plexus_main_commit. For a larger edit, plexus_workspace gives you your own worktree; finish with
   plexus_workspace_merge. Never edit files that a running task lists in its paths.
-- A solo_task on your own Claude account continues a copy of this conversation: look at the relevant code before you
-  hand the work over, and keep the description short.`
+- Hand over the code you looked at: "context" on solo_task / add_task / continue_task lists files and line ranges
+  ("src/a.ts:40-120"); Plexus reads them into the agent's prompt, so it neither explores again nor carries this chat.
+  Without "context", a solo_task on your own Claude account continues a copy of this conversation while it is small.
+- A question about an agent's work (what it did, why it is slow, a result) is answered by you from plexus_task and
+  plexus_task_log; continue_task is for more work, never for a question.`
     : `- The plexus tools are not available in this run: act through the JSON actions under OUTPUT. You may still read files and logs.`;
   return `# HOW YOU WORK
 ${where}
@@ -355,7 +411,7 @@ End with ONLY one JSON object (no prose after it):
 {"type":"pause"}
 {"type":"stop"}
 {"type":"resume"} → continues every unfinished pipeline task: only when the user wants the project itself to continue (with unfinished tasks, as a proposal); never to get a request done, which the other actions do while the project is paused, stopped or idle.
-{"type":"solo_task","title":"short title in the user's language","description":"what to change, where (files, functions, the cause you found), and 2-5 checks that say it is done","account":"optional account id"} → ONE agent (your model, own worktree, tests, self-review, merge) for work that still needs investigation or design; runs even when the project is idle, paused or finished. Checks are commands the repo already runs (build, typecheck, tests), never screenshots, demo data, a running server, new test infrastructure, data models or endpoints the request does not need. Work larger than one session: a first slice, and name the rest.
+{"type":"solo_task","title":"short title in the user's language","description":"what to change, where (files, functions, the cause you found), and 2-5 checks that say it is done","account":"optional account id"} → ONE agent (your model, own worktree, tests, self-review, merge) for work that still needs investigation or design; runs even when the project is idle, paused or finished. Checks are commands the repo already runs (build, typecheck, tests), never screenshots, demo data, a running server, new test infrastructure, data models or endpoints the request does not need. Work larger than one session: a first slice, and name the rest. Optional "context": ["src/a.ts:40-120", "src/b.ts"] (the code you read that it needs, at most 10, ranges rather than whole files); "size":"small" for a change of a few files whose place and fix you know (it runs on the lighter model, fresh).
 {"type":"continue_task","task_id":"T5","instructions":"what to do next"} → more work for the agent that did T5, in its conversation and worktree.
 {"type":"send_message","task_id":"T5","text":"..."} → delivered to that agent at the start of its next run.
 {"type":"add_task","title":"short title in the user's language","description":"...","role":"implementer","depends_on":["T3"],"priority":50} → a team-pipeline task; role "implementer" (the default) for a clear, well-scoped change: it does exactly the described task, so name the files, the behaviour and the checks; while the project is paused, stopped or idle it runs right away with its review, fixes and merge, and can only depend on finished tasks or tasks of the same request.

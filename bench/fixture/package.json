@@ -1,0 +1,10 @@
+{
+  "name": "shop-cart",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A small shopping cart library with a command-line interface",
+  "scripts": {
+    "test": "node --test"
+  }
+}

@@ -9,7 +9,7 @@ function rowToTask(r: any): Task {
     status: r.status, deps: json(r.deps, []), parentId: r.parent_id, branch: r.branch, worktree: r.worktree, priority: r.priority,
     attempts: r.attempts, accountId: r.account_id, lastAccountId: r.last_account_id, authorAccountId: r.author_account_id,
     reviewCycles: r.review_cycles, acceptance: json(r.acceptance, []), acIds: json(r.ac_ids, []), result: json<AgentResult | null>(r.result, null), error: r.error,
-    models: json(r.models, {}), efforts: json(r.efforts, {}), paths: json(r.paths, []), skills: json(r.skills, []), originSessionId: r.origin_session_id ?? null,
+    models: json(r.models, {}), efforts: json(r.efforts, {}), paths: json(r.paths, []), skills: json(r.skills, []), context: json(r.context, []), originSessionId: r.origin_session_id ?? null,
     adhoc: !!r.adhoc, cliSessionId: r.cli_session_id ?? null, cliAccountId: r.cli_account_id ?? null,
     cliCtxTokens: r.cli_ctx_tokens ?? 0, cliUsedAt: r.cli_used_at ?? null, cliForkCwd: r.cli_fork_cwd ?? null, pinnedAccountId: r.pinned_account_id ?? null,
     laneFrom: r.lane_from ?? null, requestId: r.request_id ?? null, follows: parseFollows(r.follows),
@@ -72,6 +72,8 @@ export function createTask(projectId: string, t: {
   requestId?: string | null;
   follows?: string[];
   adhoc?: boolean; lastAccountId?: string | null;
+  /** Code to read into the agent's first prompt (`path` or `path:start-end`). */
+  context?: string[];
   /** Continue this task's agent: same worktree path and CLI conversation (see `laneFields`). */
   laneFrom?: Task | null;
   pinnedAccountId?: string | null;
@@ -97,8 +99,8 @@ export function createTask(projectId: string, t: {
     .run(id, projectId, seq, t.title, t.description ?? '', t.role, t.kind, JSON.stringify(t.deps ?? []), t.parentId ?? null, t.branch ?? null,
       t.worktree ?? null, t.priority ?? 50, JSON.stringify(t.acceptance ?? []), JSON.stringify(acIds), t.authorAccountId ?? null, t.reviewCycles ?? 0, JSON.stringify(normPaths(t.paths ?? [])), origin, adhoc ? 1 : 0, t.lastAccountId ?? null, now(), now(), requestId, follows, JSON.stringify(skills));
   const lane = t.laneFrom ? laneFields(t.laneFrom) : null;
-  if (lane || t.pinnedAccountId || t.inbox?.length) {
-    updateTask(id, { ...(lane ?? {}), ...(t.pinnedAccountId ? { pinnedAccountId: t.pinnedAccountId } : {}), ...(t.inbox?.length ? { inbox: t.inbox } : {}) }, true);
+  if (lane || t.pinnedAccountId || t.inbox?.length || t.context?.length) {
+    updateTask(id, { ...(lane ?? {}), ...(t.pinnedAccountId ? { pinnedAccountId: t.pinnedAccountId } : {}), ...(t.inbox?.length ? { inbox: t.inbox } : {}), ...(t.context?.length ? { context: t.context.slice(0, 20) } : {}) }, true);
   }
   const task = getTask(id)!;
   bus.emitEvent('task.created', projectId, { id, seq, title: task.title, role: task.role, kind: task.kind });
@@ -110,7 +112,7 @@ const COLS: Record<string, string> = {
   priority: 'priority', attempts: 'attempts', accountId: 'account_id', lastAccountId: 'last_account_id', authorAccountId: 'author_account_id',
   reviewCycles: 'review_cycles', result: 'result', error: 'error', acceptance: 'acceptance', acIds: 'ac_ids', models: 'models', efforts: 'efforts', paths: 'paths',
   cliSessionId: 'cli_session_id', cliAccountId: 'cli_account_id', cliCtxTokens: 'cli_ctx_tokens', cliUsedAt: 'cli_used_at', cliForkCwd: 'cli_fork_cwd',
-  pinnedAccountId: 'pinned_account_id', laneFrom: 'lane_from', inbox: 'inbox', requestId: 'request_id', follows: 'follows', skills: 'skills',
+  pinnedAccountId: 'pinned_account_id', laneFrom: 'lane_from', inbox: 'inbox', requestId: 'request_id', follows: 'follows', skills: 'skills', context: 'context',
 };
 
 /**

@@ -11,5 +11,12 @@ export function plexusMcp(env: Record<string, string>): McpServerSpec {
   };
 }
 
-/** What a task agent gets: only the checklist tool, which needs no connection to the daemon. */
+/** Only the checklist tool, which needs no connection to the daemon (when Plexus runs without its API, e.g. in tests). */
 export const taskMcp = (): McpServerSpec => plexusMcp({ PLEXUS_TOOLS: PLAN_TOOL });
+
+/**
+ * What a task agent gets: the coordinator's whole tool list, of which it can call only the checklist tool. The tool
+ * schemas head every request, so the same list everywhere lets a task fork or resume the coordinator's conversation (and
+ * a fix or checkpoint resume a forked one) without the provider re-caching the whole conversation.
+ */
+export const agentMcp = (): McpServerSpec => plexusMcp({ PLEXUS_CALLABLE: PLAN_TOOL });

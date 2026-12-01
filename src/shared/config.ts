@@ -63,6 +63,16 @@ export interface AppConfig {
   codemapChars: number;
   laneNotesChars: number;
   handoffFiles: number;
+  /** A new agent continues (forks) the coordinator's conversation only while it is at most this many thousand tokens. */
+  forkCtxMaxK: number;
+  /** Characters of code Plexus reads for a task from the files its coordinator listed (`context`). */
+  contextPackChars: number;
+  /** Minutes one check command (typecheck, tests) may run when Plexus verifies a task. */
+  checkTimeoutMin: number;
+  /** Large tasks (single agent, architect, planner) avoid accounts with less than this percent of the 5-hour quota left. */
+  quotaReservePct: number;
+  /** A task stopped by an account's quota waits for that account (its conversation is cached there) when it resets within this many minutes. */
+  quotaWaitResumeMin: number;
 
   // ---- coordinator chat
   /** Minutes the coordinator may stay silent before its turn is stopped. */
@@ -134,11 +144,16 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   codemapChars: 4_000,
   laneNotesChars: 4_000,
   handoffFiles: 8,
+  forkCtxMaxK: 60,
+  contextPackChars: 30_000,
+  checkTimeoutMin: 10,
+  quotaReservePct: 15,
+  quotaWaitResumeMin: 30,
 
   chatIdleTimeoutMin: 5,
   chatHistoryMessages: 20,
   chatMessageChars: 1_500,
-  chatCtxMaxK: 120,
+  chatCtxMaxK: 60,
   digestEvents: 10,
   digestDone: 15,
 
@@ -188,6 +203,11 @@ export const CONFIG_BOUNDS: { [K in keyof AppConfig]?: [number, number] } = {
   codemapChars: [500, 30_000],
   laneNotesChars: [500, 30_000],
   handoffFiles: [0, 50],
+  forkCtxMaxK: [0, 1000],
+  contextPackChars: [0, 200_000],
+  checkTimeoutMin: [1, 120],
+  quotaReservePct: [0, 50],
+  quotaWaitResumeMin: [0, 300],
 
   chatIdleTimeoutMin: [1, 60],
   chatHistoryMessages: [2, 100],

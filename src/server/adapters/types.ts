@@ -32,6 +32,8 @@ export interface RunSpec {
   /** Reasoning effort, already checked against the model's supported efforts (see models.ts). */
   effort?: string;
   readOnly: boolean;
+  /** Built-in tools the agent gets (Claude --tools); undefined: AGENT_TOOLS. readOnly wins. */
+  tools?: string[];
   /** Text for the CLI's system prompt (same for every task of a role, so it is cached); prepended to the prompt where unsupported. Not sent on resume unless systemOnResume. */
   system?: string;
   /** Send `system` on a resume too, where the CLI has a system-prompt option (Claude does not keep it across --resume). */

@@ -133,6 +133,8 @@ function coordinatorFork(projectId: string, sessionId: string | null | undefined
     return m ? { ctx: Number((m.meta?.tokens as any)?.lastCtx ?? 0), at: m.createdAt } : null;
   })();
   if (!last || !resumeWorthIt(last.ctx, last.at)) return null;
+  // Every call of the agent re-reads what it forked: past this size a fresh start (with a context pack) is cheaper.
+  if (last.ctx > appConfig().forkCtxMaxK * 1000) return null;
   return { cliSessionId: s.cliSessionId, cliAccountId: acct.id, cliCtxTokens: last.ctx, cliUsedAt: last.at, cliForkCwd: p.path, lastAccountId: acct.id };
 }
 
@@ -244,7 +246,7 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           const refs = a.depends_on.map(d => findTask(projectId, d)).filter((x): x is Task => !!x);
           const kept = request ? refs.filter(d => d.adhoc || d.status === 'done') : refs;
           const dropped = refs.filter(d => !kept.includes(d));
-          const t = createTask(projectId, { title: a.title, description: a.description, role: a.role, kind: a.role === 'implementer' ? 'build' : 'custom', deps: kept.map(d => d.id), priority: a.priority ?? 70, originSessionId: sessionId, adhoc: request, requestId, follows, skills: [...new Set([...requiredSkills, ...(a.skills ?? [])])] });
+          const t = createTask(projectId, { title: a.title, description: a.description, role: a.role, kind: a.role === 'implementer' ? 'build' : 'custom', deps: kept.map(d => d.id), priority: a.priority ?? 70, originSessionId: sessionId, adhoc: request, requestId, follows, context: a.context, skills: [...new Set([...requiredSkills, ...(a.skills ?? [])])] });
           copyTaskAttachments(sessionId, attachedIds(a), t.id);
           done.push(`added ${shortId(t)} "${t.title}"${request ? ` (runs now for this request; the ${status} pipeline is not touched)` : ''}` +
             (dropped.length ? `; not waiting for ${dropped.map(shortId).join(', ')} (paused pipeline work)` : ''));
@@ -261,13 +263,19 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           // Reusing the last agent's conversation (soloLane) is not "follows": only an explicit follows links the tasks.
           const follows = followIds(a.follows);
           const requestId = workRequest(a.request, a.title, follows, a.charter, a.request_title);
-          const fork = a.fresh ? null : coordinatorFork(projectId, sessionId, turn);
+          // The code the coordinator pointed at goes into a fresh agent's prompt instead of forking this whole chat.
+          // Small work runs on the implementer's (lighter) model: a conversation of another model cannot be continued
+          // from its cache, so it neither forks nor continues an earlier agent.
+          const small = a.size === 'small';
+          const context = (a.context ?? []).filter(x => typeof x === 'string' && x.trim()).slice(0, 20);
+          const fork = a.fresh || small || context.length ? null : coordinatorFork(projectId, sessionId, turn);
           const forkOk = fork && (!pin || pin === fork.cliAccountId);
-          const lane = a.fresh || forkOk ? null : soloLane(projectId, sessionId);
-          const t = createTask(projectId, { title: a.title, description: a.description, role: 'solo', kind: 'solo', priority: 75, originSessionId: sessionId, adhoc: true, laneFrom: lane, pinnedAccountId: pin, requestId, follows, skills: [...new Set([...requiredSkills, ...(a.skills ?? [])])] });
+          const lane = a.fresh || small || forkOk ? null : soloLane(projectId, sessionId);
+          const t = createTask(projectId, { title: a.title, description: a.description, role: 'solo', kind: 'solo', priority: 75, originSessionId: sessionId, adhoc: true, laneFrom: lane, pinnedAccountId: pin, requestId, follows, context, skills: [...new Set([...requiredSkills, ...(a.skills ?? [])])] });
           copyTaskAttachments(sessionId, attachedIds(a), t.id);
           if (forkOk) updateTask(t.id, fork!, true);
-          done.push(`${shortId(t)} "${t.title}" started (single agent${forkOk ? ', continuing from this conversation' : t.laneFrom && lane ? `, continuing ${shortId(lane)}'s conversation` : ''})`);
+          if (small) updateTask(t.id, { models: { ...getRole('implementer').models } }, true);
+          done.push(`${shortId(t)} "${t.title}" started (single agent${small ? ' on the lighter model' : ''}${forkOk ? ', continuing from this conversation' : t.laneFrom && lane ? `, continuing ${shortId(lane)}'s conversation` : ''}${context.length ? `, with ${context.length} code reference(s) read for it` : ''})`);
           void orchestrator.tick();
           break;
         }
@@ -277,6 +285,7 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           const follows = followIds(a.follows);
           const joined = (follows ?? []).some(f => getTask(f)?.requestId);
           const t = orchestrator.continueTask(prev.id, a.instructions, a.title, sessionId, false, attachedIds(a), follows);
+          if (t.id !== prev.id && a.context?.length) updateTask(t.id, { context: a.context.slice(0, 20) }, true);
           if (requiredSkills.length || a.skills?.length) updateTask(t.id, { skills: [...new Set([...(t.skills ?? []), ...requiredSkills, ...(a.skills ?? [])])] });
           // Continuing standalone work grouped both into a new Request: name it and give it the charter sent with it.
           if (t.id !== prev.id && !prev.requestId && t.requestId) {
