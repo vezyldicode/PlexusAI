@@ -5,7 +5,8 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode, type R
 import { Check, RotateCcw } from 'lucide-react';
 import { api } from './api.ts';
 import type { AppConfig } from '../../src/shared/config.ts';
-import type { Project, ProjectSettings } from './types.ts';
+import { effortsFor, modelOptions, refreshModels, useModels } from './models.tsx';
+import type { Project, ProjectSettings, Provider } from './types.ts';
 import { ContextMenu, Ic } from './ui.tsx';
 
 export interface ConfigView {
@@ -26,7 +27,9 @@ interface Field<K extends string> {
   key: K;
   label: string;
   tip: string;
-  kind: 'slider' | 'number' | 'seg' | 'toggle' | 'text';
+  kind: 'slider' | 'number' | 'seg' | 'toggle' | 'text' | 'model' | 'effort';
+  /** Whose models or efforts a `model` / `effort` field offers. */
+  provider?: Provider;
   unit?: string;
   min?: number;
   max?: number;
@@ -41,9 +44,30 @@ interface Group<K extends string> { title: string; note?: string; fields: Field<
 type CK = keyof AppConfig;
 type PK = keyof ProjectSettings | 'review';
 
-export type EngineTab = 'quota' | 'scheduler' | 'context' | 'coordinator' | 'advanced';
+export type EngineTab = 'models' | 'quota' | 'scheduler' | 'context' | 'coordinator' | 'advanced';
 
 export const ENGINE_GROUPS: Record<EngineTab, { lead: string; groups: Group<CK>[] }> = {
+  models: {
+    lead: 'Agents rate each task twice: intelligence, how much understanding it needs, picks the model; thoroughness, how careful the work must be, picks the effort. A model or effort set on a role or a task wins over its rating.',
+    groups: [
+      { title: 'Claude', fields: [
+        { key: 'claudeModelBasic', label: 'Basic intelligence', kind: 'model', provider: 'claude', tip: 'Model for tasks rated basic. Nothing to decide: typos, renames, mechanical edits' },
+        { key: 'claudeModelStandard', label: 'Standard intelligence', kind: 'model', provider: 'claude', tip: 'Model for tasks rated standard. Ordinary engineering in a known pattern' },
+        { key: 'claudeModelAdvanced', label: 'Advanced intelligence', kind: 'model', provider: 'claude', tip: 'Model for tasks rated advanced. Understanding is the hard part: unclear causes, concurrency, design' },
+        { key: 'claudeEffortQuick', label: 'Quick work', kind: 'effort', provider: 'claude', tip: 'Effort for tasks rated quick. Little can be missed' },
+        { key: 'claudeEffortNormal', label: 'Normal work', kind: 'effort', provider: 'claude', tip: 'Effort for tasks rated normal. A few dependent steps with the usual checks' },
+        { key: 'claudeEffortThorough', label: 'Thorough work', kind: 'effort', provider: 'claude', tip: 'Effort for tasks rated thorough. Many dependent steps, or a miss is costly or hard to notice' },
+      ] },
+      { title: 'Codex', fields: [
+        { key: 'codexModelBasic', label: 'Basic intelligence', kind: 'model', provider: 'codex', tip: 'Model for tasks rated basic. Nothing to decide: typos, renames, mechanical edits' },
+        { key: 'codexModelStandard', label: 'Standard intelligence', kind: 'model', provider: 'codex', tip: 'Model for tasks rated standard. Ordinary engineering in a known pattern' },
+        { key: 'codexModelAdvanced', label: 'Advanced intelligence', kind: 'model', provider: 'codex', tip: 'Model for tasks rated advanced. Understanding is the hard part: unclear causes, concurrency, design' },
+        { key: 'codexEffortQuick', label: 'Quick work', kind: 'effort', provider: 'codex', tip: 'Effort for tasks rated quick. Little can be missed' },
+        { key: 'codexEffortNormal', label: 'Normal work', kind: 'effort', provider: 'codex', tip: 'Effort for tasks rated normal. A few dependent steps with the usual checks' },
+        { key: 'codexEffortThorough', label: 'Thorough work', kind: 'effort', provider: 'codex', tip: 'Effort for tasks rated thorough. Many dependent steps, or a miss is costly or hard to notice' },
+      ] },
+    ],
+  },
   quota: {
     lead: 'How often Plexus reads each account\'s usage, and when it lets an account rest. Reading usage never calls a model, so it costs no quota.',
     groups: [
@@ -228,6 +252,42 @@ function TextInput({ value, onValue, label, placeholder }: { value: string; onVa
     onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }} />;
 }
 
+/** A model of one provider: one its accounts offer, another id typed in, or the CLI's own default (empty). */
+function ModelSelect({ provider, value, onValue, label }: { provider: Provider; value: string; onValue: (s: string) => void; label: string }) {
+  const catalog = useModels();
+  const [other, setOther] = useState(false);
+  const options = modelOptions(catalog, provider);
+  const w = value.toLowerCase();
+  const listed = options.find(o => o.id.toLowerCase() === w);
+  const offered = !value || !catalog[provider]?.length || catalog[provider]!.some(m => m.id.toLowerCase() === w || m.resolved?.toLowerCase() === w);
+  return (
+    <span className="cfg-model">
+      {!offered && <span className="cfg-warn">Not offered by any account</span>}
+      {other
+        ? <input className="cfg-text mono" autoFocus defaultValue={value} placeholder="Model id, as the CLI takes it" aria-label={label} spellCheck={false}
+            onBlur={e => { setOther(false); onValue(e.currentTarget.value.trim()); }} onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }} />
+        : <select value={listed?.id ?? value} aria-label={label} onChange={e => { if (e.target.value === '__other__') setOther(true); else onValue(e.target.value); }}>
+            <option value="">CLI default</option>
+            {options.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}
+            {value && !listed && <option value={value}>{value}</option>}
+            <option value={'__other__'}>Other…</option>
+          </select>}
+    </span>
+  );
+}
+
+function EffortPick({ provider, value, onValue, label }: { provider: Provider; value: string; onValue: (s: string) => void; label: string }) {
+  const { efforts } = effortsFor(useModels(), provider, 'any model');
+  const list = efforts.length ? efforts : ['low', 'medium', 'high'];
+  return (
+    <select value={value} aria-label={label} onChange={e => onValue(e.target.value)}>
+      <option value="">CLI default</option>
+      {list.map(e => <option key={e} value={e}>{e}</option>)}
+      {value && !list.includes(value) && <option value={value}>{value}</option>}
+    </select>
+  );
+}
+
 function Control<K extends string>({ f, value, bounds, onValue }: { f: Field<K>; value: unknown; bounds?: [number, number]; onValue: (v: unknown) => void }) {
   const min = f.min ?? bounds?.[0] ?? 0, max = f.max ?? bounds?.[1] ?? 100;
   // Always present, so number boxes line up in one column whether a row has a unit or not.
@@ -243,6 +303,8 @@ function Control<K extends string>({ f, value, bounds, onValue }: { f: Field<K>;
     );
   }
   if (f.kind === 'text') return <TextInput value={String(value ?? '')} onValue={onValue} label={f.label} placeholder={f.placeholder} />;
+  if (f.kind === 'model') return <ModelSelect provider={f.provider!} value={String(value ?? '')} onValue={onValue} label={f.label} />;
+  if (f.kind === 'effort') return <EffortPick provider={f.provider!} value={String(value ?? '')} onValue={onValue} label={f.label} />;
   const n = Number(value ?? 0);
   if (f.kind === 'number') return <span className="cfg-pair"><NumInput value={n} min={bounds?.[0] ?? min} max={bounds?.[1] ?? max} onValue={onValue} label={f.label} />{unit}</span>;
   // Slider with the exact figure next to it; the figure also takes values past the slider's range (within the bounds).
@@ -264,6 +326,7 @@ function Control<K extends string>({ f, value, bounds, onValue }: { f: Field<K>;
 const fmtDefault = (v: unknown, f: Field<string>) => {
   if (f.kind === 'toggle') return v ? 'on' : 'off';
   if (f.kind === 'seg') return f.options?.find(o => o.value === v)?.label ?? String(v);
+  if (f.kind === 'model' || f.kind === 'effort') return v ? String(v) : 'CLI default';
   if (f.kind === 'text') return v ? String(v) : 'empty';
   if (f.zero && v === 0) return f.zero;
   return `${typeof v === 'number' ? v.toLocaleString('en-US') : v}${f.unit ? ` ${f.unit}` : ''}`;
@@ -374,6 +437,7 @@ export function EngineSettings({ tab, title, store }: { tab: EngineTab; title: s
     <section className="cfg">
       <div className="settings-head"><h2>{title}</h2><SaveMarkSlot s={store.saved} /></div>
       <p className="lead">{spec.lead}</p>
+      {tab === 'models' && <div className="row cfg-refresh"><button data-tip="Ask the CLIs for their models now, for example after a new release" onClick={() => void refreshModels()}>Refresh model list</button></div>}
       {!v ? <div className="sub cfg-loading">Loading</div> : spec.groups.map(g => (
         <GroupBlock key={g.title} g={g}>
           {tab === 'context' && g.title === 'Prompt size' && <PromptPreset store={store} />}

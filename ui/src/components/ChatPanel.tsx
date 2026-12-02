@@ -638,7 +638,10 @@ function TokenStat({ total, runs, run }: { total: TokenUsage; runs: number; run?
   );
 }
 
-const FROM: Record<TaskModelInfo['modelFrom'], string> = { task: 'set for this task', coordinator: 'coordinator setting', role: 'role default', plexus: 'Plexus default for the role', default: 'CLI default' };
+const FROM: Record<TaskModelInfo['modelFrom'], string> = { task: 'set for this task', rating: 'rating of this task', coordinator: 'coordinator setting', role: 'role default', plexus: 'default rating of the role', default: 'CLI default' };
+
+/** How a task was rated, for people: "advanced · thorough" (an axis that was not rated follows the role). */
+const ratingText = (t: Task) => [t.intelligence ? `${t.intelligence} intelligence` : '', t.thoroughness ? `${t.thoroughness} work` : ''].filter(Boolean).join(' · ');
 
 /** Account, model and effort for one task: what its next run (or its continuation) uses. Disabled while it runs. */
 function AgentPicker({ task, info, accounts, catalog, onError, reload, onClose }: {
@@ -653,9 +656,11 @@ function AgentPicker({ task, info, accounts, catalog, onError, reload, onClose }
     return () => { removeEventListener('mousedown', out); el?.removeEventListener('keydown', key); };
   }, [onClose]);
   const patch = (body: Record<string, unknown>) => api('PATCH', `/api/tasks/${task.id}`, body).then(reload).catch(e => onError(e.message));
-  const enabled = accounts.filter(a => a.enabled);
+  const only = task.requestedProvider;
+  const allProviders = [...new Set(accounts.filter(a => a.enabled).map(a => a.provider))];
+  const enabled = accounts.filter(a => a.enabled && (!only || a.provider === only));
   const pinned = task.pinnedAccountId ? accounts.find(a => a.id === task.pinnedAccountId) : undefined;
-  const providers: Provider[] = pinned ? [pinned.provider] : [...new Set([info.provider, ...enabled.map(a => a.provider)])];
+  const providers: Provider[] = only ? [only] : pinned ? [pinned.provider] : [...new Set([info.provider, ...enabled.map(a => a.provider)])];
   const finished = ['done', 'failed', 'cancelled'].includes(task.status);
   return (
     <div ref={ref} className="coord-panel" role="dialog" aria-label={`T${task.seq} model`}>
@@ -664,6 +669,25 @@ function AgentPicker({ task, info, accounts, catalog, onError, reload, onClose }
         <button className="icon-btn" title="Close" aria-label="Close" onClick={onClose}><Ic i={X} size={14} /></button>
       </div>
       <div className="me coord-me">
+        {(task.intelligence || task.thoroughness) && (
+          <div className="me-row">
+            <span className="me-label">Rated</span>
+            <span className="sub">{ratingText(task)}{task.ratingReason ? `: ${task.ratingReason}` : ''}</span>
+          </div>
+        )}
+        {(info.notes ?? []).map(n => <div key={n} className="me-row"><span className="me-label" /><span className="sub">{n}</span></div>)}
+        {(allProviders.length > 1 || only) && (
+          <div className="me-row">
+            <span className="me-label">Runs on</span>
+            <div className="seg" role="radiogroup" aria-label="Provider">
+              <button role="radio" aria-checked={!only} title="Plexus picks the provider" onClick={() => void patch({ requestedProvider: null })}>Any</button>
+              {[...new Set([...allProviders, ...(only ? [only] : [])])].map(p => (
+                <button key={p} role="radio" aria-checked={only === p} title={`Only on ${PROVIDER_NAME[p]}: the task waits while no ${PROVIDER_NAME[p]} account can run`}
+                  onClick={() => void patch({ requestedProvider: p })}>{PROVIDER_NAME[p]}</button>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="me-row">
           <span className="me-label">Account</span>
           <div className="seg" role="radiogroup" aria-label="Account">
@@ -795,7 +819,7 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
   const sm = shownModel(info);
   const chipModel = info ? withProvider(PROVIDER_NAME[info.provider], modelLabel(catalog, info.provider, sm.model)) : 'Model';
   const chipTitle = !info ? 'Model and effort' : !info.editable ? 'Running: the model and effort of a run cannot change while it runs'
-    : `Model: ${FROM[info.modelFrom]} · effort: ${FROM[info.effortFrom]}. Click to change`;
+    : `Model: ${FROM[info.modelFrom]} · effort: ${FROM[info.effortFrom]}${ratingText(task) ? ` · rated ${ratingText(task)}` : ''}${task.requestedProvider ? ` · only on ${PROVIDER_NAME[task.requestedProvider]}, as requested` : ''}. Click to change`;
 
   // Last error, or the result, folded above the message box.
   const failedNow = !!task.error && task.status !== 'done';

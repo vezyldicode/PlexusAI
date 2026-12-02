@@ -95,11 +95,15 @@ export function resolveEffort(models: ModelInfo[] | null, model: string | undefi
   return { effort: e, warning: null };
 }
 
+/** Models known for a run on `account`: the cached list when present, else read once; null when the CLI cannot tell. */
+export async function knownModels(account: Account): Promise<ModelInfo[] | null> {
+  return cachedModels(account) ?? await modelsFor(account).catch(() => null);
+}
+
 /** Effort for a run on `account`, using cached models when present and reading them once otherwise. */
 export async function effortForRun(account: Account, model: string | undefined, effort: string | undefined): Promise<EffortDecision> {
   if (!effort?.trim()) return { effort: undefined, warning: null };
-  const models = cachedModels(account) ?? await modelsFor(account).catch(() => null);
-  return resolveEffort(models, model, effort);
+  return resolveEffort(await knownModels(account), model, effort);
 }
 
 /** Keep only known providers with a well-formed effort name (API input). */

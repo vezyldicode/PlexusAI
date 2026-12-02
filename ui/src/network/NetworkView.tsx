@@ -153,6 +153,12 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
   const [hover, setHover] = useState<NodeBox | null>(null);
   const [edit, setEdit] = useState<{ n: NodeBox; provider: Provider; model: string; effort: string } | null>(null);
   const editFor = (n: NodeBox, provider: Provider) => ({ n, provider, model: n.task.models?.[provider] ?? '', effort: n.task.efforts?.[provider] ?? '' });
+  /** What an empty field means: what the task resolves to on its own provider, else the role's setting. */
+  const inheritedOf = (e: { n: NodeBox; provider: Provider }): { model?: string; effort?: string } => {
+    const info = detail.models?.[e.n.task.id], role = roleOf(e.n.task);
+    if (info?.provider !== e.provider) return { model: role?.models[e.provider], effort: role?.efforts?.[e.provider] };
+    return { model: (info.modelFrom !== 'task' && info.model) || undefined, effort: (info.effortFrom !== 'task' && info.effort) || undefined };
+  };
   const saveModel = () => {
     if (!edit) return;
     const t = edit.n.task;
@@ -311,6 +317,8 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
                 <dt>Role</dt><dd>{t.role} · {t.kind}</dd>
                 <dt>Account</dt><dd>{accountOf(t)?.label ?? '—'}</dd>
                 <dt>Model</dt><dd>{modelOf(t) || 'CLI default'}{effortOf(t) ? ` · ${effortOf(t)} effort` : ''}</dd>
+                {(t.intelligence || t.thoroughness) && <><dt>Rated</dt><dd>{[t.intelligence, t.thoroughness].filter(Boolean).join(' · ')}{t.ratingReason ? `: ${t.ratingReason}` : ''}</dd></>}
+                {t.requestedProvider && <><dt>Provider</dt><dd>Only {t.requestedProvider === 'codex' ? 'Codex' : t.requestedProvider === 'claude' ? 'Claude' : 'Mock'}, as requested</dd></>}
               </>}
               {originOf(t) !== 'plan' && <><dt>From</dt><dd>{t.originSessionId ? 'Coordinator chat' : 'Coordinator'}</dd></>}
               {t.paths.length > 0 && <><dt>Files</dt><dd className="mono">{t.paths.join(', ')}</dd></>}
@@ -330,15 +338,15 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
             <select value={edit.provider} onChange={e => setEdit(editFor(edit.n, e.target.value as Provider))}>
               <option value="claude">Claude</option><option value="codex">Codex</option><option value="mock">Mock</option>
             </select>
-            <input autoFocus list="model-hints" value={edit.model} placeholder={roleOf(edit.n.task)?.models[edit.provider] || 'CLI default'} onChange={e => setEdit({ ...edit, model: e.target.value })} />
+            <input autoFocus list="model-hints" value={edit.model} placeholder={inheritedOf(edit).model || 'CLI default'} onChange={e => setEdit({ ...edit, model: e.target.value })} />
             <ModelDatalist id="model-hints" provider={edit.provider} catalog={catalog} />
           </div>
           <div className="pop-row">
-            <EffortSelect catalog={catalog} provider={edit.provider} model={edit.model.trim() || roleOf(edit.n.task)?.models[edit.provider]} value={edit.effort}
-              fallbackLabel={roleOf(edit.n.task)?.efforts?.[edit.provider] ? `Effort: ${roleOf(edit.n.task)!.efforts[edit.provider]} (role)` : undefined}
+            <EffortSelect catalog={catalog} provider={edit.provider} model={edit.model.trim() || inheritedOf(edit).model} value={edit.effort}
+              fallbackLabel={inheritedOf(edit).effort ? `Effort: ${inheritedOf(edit).effort} (default)` : undefined}
               onChange={v => setEdit({ ...edit, effort: v })} />
           </div>
-          <div className="pop-note">{edit.n.task.status === 'running' ? 'Applies from the next attempt' : 'Empty uses the role default'}</div>
+          <div className="pop-note">{edit.n.task.status === 'running' ? 'Applies from the next attempt' : 'Empty uses the rating of the task or its role'}</div>
           <div className="pop-actions"><button onClick={() => setEdit(null)}>Cancel</button><button className="primary" onClick={saveModel}>Save</button></div>
         </div>
       )}

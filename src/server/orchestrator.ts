@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { assertProjectAvailable, removingProjects } from './project-lifecycle.ts';
 import { join, relative } from 'node:path';
-import type { Account, AgentResult, Project, Task, TaskReportSnapshot } from '../shared/types.ts';
+import type { Account, AgentResult, Project, Provider, Task, TaskReportSnapshot } from '../shared/types.ts';
 import { listAccounts, releaseCooldowns } from './accounts.ts';
 import { mustSession, setControlSession, updateSession } from './chat.ts';
 import { getRequest, reopenRequest } from './requests.ts';
@@ -13,8 +13,9 @@ import {
   appendIssues, appendMemory, folderProblem, getProject, mustFolder, listProjects, mustProject, parseDecisions, postMessage, readAcceptance, readMemory, recordDecision, replaceDecisions,
   setProjectStatus, plexusDir, updateProject, writeAcceptance, writeMemory,
 } from './projects.ts';
-import { getRole } from './roles.ts';
-import { ACTIVE, createTask, getTask, listTasks, pathsOverlap, runnableTasks, setStatus, shortId, updateTask, USER_FOLLOW_UP } from './tasks.ts';
+import { carriedChoice, getRole } from './roles.ts';
+import { cleanRating } from './levels.ts';
+import { ACTIVE, createTask, getTask, inheritedChoice, listTasks, pathsOverlap, runnableTasks, setStatus, shortId, updateTask, USER_FOLLOW_UP, type TaskChoice } from './tasks.ts';
 import { changedLines, deleteBranchIfMerged, git, hasCommitsAhead, pruneTaskBranches, removeWorktree } from './util/git.ts';
 import { baseRef, commitsSince, conflictNotice, FOLDER_SYNC_BRANCH, mergeIntoBase, onFolderConflict, prepareProjectRepo, type MergeOutcome, type SyncResult } from './checkout.ts';
 import { CONTEXT_DIR } from './context.ts';
@@ -26,6 +27,7 @@ import { attachmentNote, copyTaskAttachments, validateTaskAttachments } from './
 import { createPlannedTasks, finishLead, leadHolds, refreshLeads, resumeLead } from './request-lead.ts';
 
 const UNAVAILABLE = new Set(['limited', 'transient', 'needs_login', 'blocked', 'disabled']);
+const PROVIDER_LABEL: Record<Provider, string> = { claude: 'Claude', codex: 'Codex', mock: 'Mock' };
 const INDEPENDENT_KINDS = new Set(['review', 'evaluate']);
 /** Evaluation gaps up to this many go to one single-agent task instead of one task (and hand-off) each (Settings → Scheduler). */
 const bundleGapsMax = () => appConfig().gapBundleMax;
@@ -71,6 +73,7 @@ const LARGE_KINDS = new Set(['solo', 'architect', 'plan']);
 export function waitsForQuotaReset(t: Task, accounts: Account[], at = Date.now()): boolean {
   if (t.status !== 'interrupted' || !t.cliSessionId || !t.cliAccountId) return false;
   const holder = accounts.find(a => a.id === t.cliAccountId);
+  if (t.requestedProvider && holder?.provider !== t.requestedProvider) return false;
   if (!holder?.enabled || holder.state !== 'limited' || !holder.cooldownUntil) return false;
   const resetAt = Date.parse(holder.cooldownUntil);
   if (!(resetAt > at) || resetAt - at > appConfig().quotaWaitResumeMin * 60_000) return false;
@@ -86,10 +89,12 @@ export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccou
   if (waitsForQuotaReset(t, accounts)) return null;
   let cands = accounts.filter(a => a.enabled && !UNAVAILABLE.has(a.state) && (a.running ?? 0) < a.maxConcurrency
     && (!a.cooldownUntil || a.cooldownUntil <= nowIso));
+  // A provider the user asked for is binding: it goes before the pin and the role's own providers, and nothing replaces it.
+  if (t.requestedProvider) cands = cands.filter(a => a.provider === t.requestedProvider);
   // A pinned task runs on its account whenever that one can run; otherwise any other account takes over (below).
   if (t.pinnedAccountId) { const pin = cands.find(a => a.id === t.pinnedAccountId); if (pin) return pin; }
   // role.providers is a preference order; unless the role says onlyListed, any account can take any role when needed.
-  if (role.onlyListed && role.providers.length) cands = cands.filter(a => role.providers.includes(a.provider));
+  if (!t.requestedProvider && role.onlyListed && role.providers.length) cands = cands.filter(a => role.providers.includes(a.provider));
   const author = t.authorAccountId ? accounts.find(a => a.id === t.authorAccountId) : null;
   const authors = new Set([t.authorAccountId]);
   if (t.kind === 'evaluate' && t.requestId) {
@@ -101,7 +106,7 @@ export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccou
     if (others.length) cands = others;
     else {
       // Another usable account exists but is busy/cooling down: wait for it a while before reviewing one's own work.
-      const otherExists = accounts.some(a => !authors.has(a.id) && a.enabled && !['needs_login', 'blocked', 'disabled'].includes(a.state));
+      const otherExists = accounts.some(a => !authors.has(a.id) && a.enabled && (!t.requestedProvider || a.provider === t.requestedProvider) && !['needs_login', 'blocked', 'disabled'].includes(a.state));
       const ageMin = (Date.now() - Date.parse(t.createdAt)) / 60_000;
       if (otherExists && ageMin < p.settings.independentReviewWaitMin) return null;
     }
@@ -140,6 +145,7 @@ export class Orchestrator {
   private lastNoAccountNotice = new Map<string, number>();
   private pinNotified = new Set<string>();
   private resetNotified = new Set<string>();
+  private providerNotified = new Set<string>();
   /** Outcomes being post-processed per project; phase transitions wait for them (avoids double finish). */
   private processing = new Map<string, number>();
 
@@ -315,7 +321,7 @@ export class Orchestrator {
    * More work for the agent that did `id`: a new task that continues its CLI conversation in the same worktree path
    * (a lane), so the agent does not re-read the project. Code-writing kinds continue as single-agent work.
    */
-  continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[], follows?: string[]): Task {
+  continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[], follows?: string[], choice: TaskChoice = {}): Task {
     const prev = getTask(id);
     if (!prev) throw new Error('no such task');
     assertProjectAvailable(prev.projectId);
@@ -329,6 +335,7 @@ export class Orchestrator {
     if (prev.requestId && getRequest(prev.requestId)?.status === 'closed') reopenRequest(prev.requestId);
     if (ACTIVE.includes(prev.status) && prev.status !== 'blocked') {
       // Still running or queued: the instructions go to its inbox instead.
+      if (Object.keys(choice).length) updateTask(prev.id, choice);
       const copied = copyTaskAttachments(sessionId, attachments, prev.id);
       return this.sendMessage(prev.id, [instructions, attachmentNote(copied)].filter(Boolean).join('\n'));
     }
@@ -340,10 +347,10 @@ export class Orchestrator {
       title: title || `${fromUser ? USER_FOLLOW_UP : 'Continue '}${shortId(prev)}: ${instructions.split('\n')[0].slice(0, 60)}`, description: instructions,
       role: 'solo', kind: 'solo', priority: 80, adhoc: true, originSessionId: sessionId ?? prev.originSessionId, laneFrom: prev,
       paths: prev.paths, pinnedAccountId: prev.pinnedAccountId, requestId, follows: follows ?? [prev.id],
+      // The model, effort, ratings and provider chosen for that agent carry over to its continuation.
+      choice: { ...carriedChoice(prev), ...choice },
     });
     copyTaskAttachments(sessionId, attachments, t.id);
-    // The model and effort chosen for that agent carry over to its continuation.
-    if (Object.keys(prev.models).length || Object.keys(prev.efforts).length) updateTask(t.id, { models: prev.models, efforts: prev.efforts }, true);
     void this.tick();
     return t;
   }
@@ -529,6 +536,20 @@ export class Orchestrator {
         }
         continue;
       }
+      if (a) this.providerNotified.delete(t.id);
+      else if (t.requestedProvider) {
+        const nowIso = now();
+        const own = accounts.filter(x => x.enabled && x.provider === t.requestedProvider);
+        if (!own.some(x => !UNAVAILABLE.has(x.state) && (!x.cooldownUntil || x.cooldownUntil <= nowIso))) {
+          noAccount++;
+          if (!this.providerNotified.has(t.id)) {
+            this.providerNotified.add(t.id);
+            const next = own.map(x => x.cooldownUntil).filter((x): x is string => !!x && x > nowIso).sort()[0];
+            postMessage(p.id, 'system', `${shortId(t)} waits for a ${PROVIDER_LABEL[t.requestedProvider]} account, as requested; none can run now${next ? ` (earliest reset ${new Date(next).toLocaleString()})` : ''}. Ask the coordinator to let any provider take it if it should not wait.`, { taskId: t.id, level: 'attention' });
+          }
+          continue;
+        }
+      }
       if (!a) {
         noAccount++;
         const last = this.lastNoAccountNotice.get(p.id) ?? 0;
@@ -623,7 +644,7 @@ export class Orchestrator {
         }
       } else {
         updateTask(t.id, { status: 'interrupted', attempts, accountId: null, error: out.reason });
-        if (accountProblem) postMessage(p.id, 'system', `${shortId(t)} paused on ${account.id}: ${out.reason}. It will be handed to the next available account.`, { taskId: t.id, level: 'handoff' });
+        if (accountProblem) postMessage(p.id, 'system', `${shortId(t)} paused on ${account.id}: ${out.reason}. It will be handed to the next available ${t.requestedProvider ? `${PROVIDER_LABEL[t.requestedProvider]} ` : ''}account.`, { taskId: t.id, level: 'handoff' });
       }
       return;
     }
@@ -737,7 +758,7 @@ export class Orchestrator {
         ? 'Build the whole project described by the brief and the acceptance criteria on your own: design (short ARCHITECTURE.md), implement, ' +
           'test, review your own diff, and verify every acceptance criterion by running its check. Report the verification in `evaluation`.'
         : `The project is not complete yet. Close these gaps (change the code where needed), then re-check the affected criteria and report every criterion in \`evaluation\`:\n${gaps}`,
-      laneFrom: prev, acIds: openIds, pinnedAccountId: prev?.pinnedAccountId ?? null,
+      laneFrom: prev, acIds: openIds, pinnedAccountId: prev?.pinnedAccountId ?? null, choice: prev ? inheritedChoice(prev) : undefined,
     });
     updateProject(p.id, { phase: 'solo' });
   }
@@ -967,7 +988,7 @@ export class Orchestrator {
       description: `Address the review comments for task ${shortId(target)} ("${target.title}").\n\nOriginal task:\n${target.description}`,
       acceptance: target.acceptance, paths: target.paths,
       // Back to the author: same account and worktree, so its CLI conversation is resumed instead of re-reading everything.
-      authorAccountId: target.authorAccountId, lastAccountId: target.authorAccountId,
+      authorAccountId: target.authorAccountId, lastAccountId: target.authorAccountId, choice: carriedChoice(target),
     });
   }
 
@@ -1014,6 +1035,7 @@ export class Orchestrator {
       title: `Resolve merge conflicts for ${shortId(t)}`, role: 'integrator', kind: 'integrate', parentId: t.id, adhoc: t.adhoc,
       branch: t.branch, worktree: t.worktree, priority: 98, paths: t.paths,
       description: `Branch ${t.branch} conflicts with ${baseRef(p)}:\n${r.detail.slice(0, 1500)}`,
+      choice: carriedChoice(t),
       lastAccountId: t.authorAccountId, // the author's conversation knows this branch best
     });
   }
@@ -1059,7 +1081,7 @@ export class Orchestrator {
     for (const f of r.follow_up_tasks) {
       if (budget-- <= 0) { postMessage(p.id, 'system', `Task budget reached; follow-up "${f.title}" not created.`); break; }
       const role = f.role || 'implementer';
-      createTask(p.id, { title: f.title, description: f.description, role, kind: role === 'implementer' ? 'build' : 'custom', acceptance: f.acceptance, acIds: f.ac_ids, priority: f.priority ?? 60, parentId: null, paths: f.paths, originSessionId: t.originSessionId, skills: t.skills });
+      createTask(p.id, { title: f.title, description: f.description, role, kind: role === 'implementer' ? 'build' : 'custom', acceptance: f.acceptance, acIds: f.ac_ids, priority: f.priority ?? 60, parentId: null, paths: f.paths, originSessionId: t.originSessionId, skills: t.skills, choice: cleanRating(f) });
     }
   }
 

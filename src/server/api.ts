@@ -10,7 +10,7 @@ import type { Provider } from '../shared/types.ts';
 import { addAccount, getAccount, listAccounts, openLogin, probeAccount, removeAccount, updateAccount } from './accounts.ts';
 import { syncBranch, unwatchBranch } from './branch.ts';
 import { createSession, defaultSession, deleteSession, listSessions, markRead, mustSession, sessionIsEmpty, updateSession } from './chat.ts';
-import { applyActions, beginMainEdit, closeSessionWorkspace, commitMainEdit, coordinatorTarget, coordinatorWorkspace, handleChat, mergeCoordinatorWorkspace, resolveProposal, setSessionChoice, statusDigest } from './coordinator.ts';
+import { applyActions, beginMainEdit, checkPin, closeSessionWorkspace, commitMainEdit, coordinatorTarget, coordinatorWorkspace, handleChat, mergeCoordinatorWorkspace, providerRef, resolveProposal, setSessionChoice, statusDigest } from './coordinator.ts';
 import { bus, recentEvents } from './events.ts';
 import { orchestrator } from './orchestrator.ts';
 import { removeProject } from './project-removal.ts';
@@ -30,7 +30,7 @@ import { adoptIntoRequest } from './request-grouping.ts';
 import type { Run } from '../shared/types.ts';
 import { projectUsage } from './usage.ts';
 import { readLogTurns, turnMessages } from './runlog.ts';
-import { ROLE_EFFORT, taskModelInfo } from './worker.ts';
+import { COORDINATOR_EFFORT, taskModelInfo } from './worker.ts';
 import { describeClaudeEvent } from './adapters/claude.ts';
 import { describeCodexEvent } from './adapters/codex.ts';
 import { cleanEfforts, modelCatalog } from './models.ts';
@@ -377,7 +377,7 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
       stored: t.stored, auto: t.auto,
       // What "Default" means for this provider's model/effort in a session (the coordinator role's own default).
       defaultModel: t.account ? t.role.models[t.account.provider] ?? null : null,
-      defaultEffort: t.account ? t.role.efforts?.[t.account.provider] || ROLE_EFFORT.coordinator : null };
+      defaultEffort: t.account ? t.role.efforts?.[t.account.provider] || COORDINATOR_EFFORT : null };
   });
   // One file for a chat message, as the raw request body (streamed to disk). The message names it by id when sent.
   app.post('/api/chat-sessions/:id/attachments', async req => {
@@ -474,7 +474,9 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
       pin = b.pinnedAccountId ? String(b.pinnedAccountId) : null;
       if (pin && !listAccounts().some(a => a.id === pin)) throw new Error(`unknown account ${pin}`);
     }
-    return updateTask(t.id, { ...(b.priority !== undefined && { priority: Number(b.priority) }), ...(b.description !== undefined && { description: String(b.description) }), ...(b.title !== undefined && { title: String(b.title) }), ...(b.models && typeof b.models === 'object' && { models: cleanModels(b.models) }), ...(b.efforts && typeof b.efforts === 'object' && { efforts: cleanEfforts(b.efforts) }), ...(pin !== undefined && { pinnedAccountId: pin }),
+    const provider = 'requestedProvider' in b ? providerRef(b.requestedProvider ? String(b.requestedProvider) : null) : undefined;
+    checkPin(pin === undefined ? t.pinnedAccountId : pin, provider === undefined ? t.requestedProvider : provider);
+    return updateTask(t.id, { ...(b.priority !== undefined && { priority: Number(b.priority) }), ...(b.description !== undefined && { description: String(b.description) }), ...(b.title !== undefined && { title: String(b.title) }), ...(b.models && typeof b.models === 'object' && { models: cleanModels(b.models) }), ...(b.efforts && typeof b.efforts === 'object' && { efforts: cleanEfforts(b.efforts) }), ...(pin !== undefined && { pinnedAccountId: pin }), ...(provider !== undefined && { requestedProvider: provider }),
       ...('requestId' in b && { requestId: requestIdFor(t.projectId, b.requestId) }) });
   });
   // Turn standalone work into a Request of its own (with its review / fix sub-tasks); the user names it in the charter.

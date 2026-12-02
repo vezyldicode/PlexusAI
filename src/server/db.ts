@@ -113,6 +113,11 @@ const MIGRATIONS: string[] = [
   `ALTER TABLE tasks ADD COLUMN context TEXT NOT NULL DEFAULT '[]';`,
   `ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;`,
   `ALTER TABLE projects ADD COLUMN archived_status TEXT;`,
+  // How a task was rated (picks model and effort), and the provider the user asked for.
+  `ALTER TABLE tasks ADD COLUMN intelligence TEXT;
+   ALTER TABLE tasks ADD COLUMN thoroughness TEXT;
+   ALTER TABLE tasks ADD COLUMN rating_reason TEXT;
+   ALTER TABLE tasks ADD COLUMN requested_provider TEXT;`,
 ];
 
 export function getDb(): DatabaseSync {

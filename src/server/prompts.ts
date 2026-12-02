@@ -9,6 +9,7 @@ import { directivesChangedAt, directivesFor, readerOf } from './directives.ts';
 import { getTask, isUserFollowUp, shortId } from './tasks.ts';
 import { autoCommit, baseRef } from './checkout.ts';
 import { requiredSkillPrompt } from './skills.ts';
+import { modelPolicy } from './levels.ts';
 
 export const TASK_DIR = '.plexus-task';
 export const RESULT_FILE = `${TASK_DIR}/result.json`;
@@ -26,7 +27,7 @@ const COMMON_FIELDS = `  "status": "done" | "partial" | "blocked" | "failed",
   "questions": [{ "question": "...", "default_answer": "the assumption you used" }],
   "follow_up_tasks": [{ "title": "...", "description": "...", "role": "implementer", "acceptance": ["..."], "paths": ["files or directories it will change"], "ac_ids": ["AC3"] }]`;
 
-const PLAN_TASKS = `  "tasks": [{ "key": "auth-api", "title": "...", "description": "...", "role": "implementer", "depends_on": ["db-schema"], "follows": [], "acceptance": ["..."], "paths": ["src/auth/", "test/auth.test.ts"], "ac_ids": ["AC3", "AC7"] }]
+const PLAN_TASKS = `  "tasks": [{ "key": "auth-api", "title": "...", "description": "...", "role": "implementer", "depends_on": ["db-schema"], "follows": [], "acceptance": ["..."], "paths": ["src/auth/", "test/auth.test.ts"], "ac_ids": ["AC3", "AC7"], "intelligence": "standard", "thoroughness": "normal", "rating_reason": "..." }]
   (ac_ids: the acceptance criteria each task serves; the task's agent sees only those criteria)`;
 const EVALUATION = `  "evaluation": { "complete": false, "criteria": [{ "id": "AC1", "pass": true, "evidence": "..." }], "report": "markdown" }
   (pass: true | false | "blocked". "blocked" = cannot be checked here: a dependency or tool that may not be installed, a
@@ -42,7 +43,7 @@ const KIND_FIELDS: Partial<Record<Task['kind'], string>> = {
   "acceptance_criteria": [{ "id": "AC1", "criterion": "...", "verify": "how to check" }],
 ${CODEMAP}`,
   plan: PLAN_TASKS,
-  checkpoint: `  "lead": { "decision": "continue" | "adjust" | "escalate", "update_tasks": [{"id":"T50","description":"..."}], "cancel_tasks": ["T51"], "add_tasks": [{"key":"next","title":"...","description":"...","role":"implementer","depends_on":[],"follows":[],"acceptance":[],"paths":[],"ac_ids":["D1"]}], "messages": [{"id":"T52","text":"..."}], "reason": "..." }`,
+  checkpoint: `  "lead": { "decision": "continue" | "adjust" | "escalate", "update_tasks": [{"id":"T50","description":"...","intelligence":"advanced","thoroughness":"normal","rating_reason":"..."}], "cancel_tasks": ["T51"], "add_tasks": [{"key":"next","title":"...","description":"...","role":"implementer","depends_on":[],"follows":[],"acceptance":[],"paths":[],"ac_ids":["D1"],"intelligence":"standard","thoroughness":"normal","rating_reason":"..."}], "messages": [{"id":"T52","text":"..."}], "reason": "..." }`,
   architect: `${PLAN_TASKS},\n${CODEMAP}`,
   compact: `  "decisions_digest": [{ "title": "...", "decision": "...", "rationale": "...", "paths": ["..."], "ac_ids": ["..."] }]`,
   review: `  "review": { "verdict": "approve" | "changes_requested", "comments": ["file:line — what to change"] }`,
@@ -140,7 +141,8 @@ export function buildTaskParts(p: Project, t: Task, role: Role, account: Account
   const scope = t.kind === 'evaluate' && t.requestId
     ? '\nFor this Request, grade only its numbered D criteria. Use the project goal and recorded decisions to check alignment. Describe conflicts, how to try the result, and limitations in the report.'
     : '';
-  const system = `# RULES\n${base()}\n\n# YOUR ROLE: ${role.name}\n${role.instructions}${scope}`;
+  const rating = RATES_TASKS.has(t.kind) ? `\n\n${modelPolicy()}` : '';
+  const system = `# RULES\n${base()}\n\n# YOUR ROLE: ${role.name}\n${role.instructions}${scope}${rating}`;
   const optionalSkills = skills.filter(name => !t.skills?.includes(name));
   const prompt = [
     ctx.shared,
@@ -159,6 +161,9 @@ export function buildTaskParts(p: Project, t: Task, role: Role, account: Account
   ].filter(Boolean).join('\n\n');
   return { system, prompt };
 }
+
+/** The kinds whose result creates planned tasks: they rate them. */
+const RATES_TASKS = new Set<Task['kind']>(['plan', 'architect', 'checkpoint']);
 
 /** The whole prompt as one text (system part first), for providers that take a single prompt and for tests. */
 export function buildTaskPrompt(p: Project, t: Task, role: Role, account: Account, progress: string, skills: string[]): string {
@@ -336,13 +341,17 @@ function coordinatorGuide(p: Project, tools: boolean): string {
   plexus_workspace_merge. Never edit files that a running task lists in its paths.
 - Hand over the code you looked at: "context" on solo_task / add_task / continue_task lists files and line ranges
   ("src/a.ts:40-120"); Plexus reads them into the agent's prompt, so it neither explores again nor carries this chat.
-  Without "context", a solo_task on your own Claude account continues a copy of this conversation while it is small.
+  Without "context", a solo_task on your own Claude account continues a copy of this conversation while it is small, when
+  its rating leads to your model; on another model it starts fresh, so give it "context".
 - A question about an agent's work (what it did, why it is slow, a result) is answered by you from plexus_task and
   plexus_task_log; continue_task is for more work, never for a question.`
     : `- The plexus tools are not available in this run: act through the JSON actions under OUTPUT. You may still read files and logs.`;
   return `# HOW YOU WORK
 ${where}
 ${how}
+- "Use Claude for this" (or Codex) means "provider" on the task action, or assign_provider for a task that exists: that task
+  runs only there and waits when it cannot. Only when the user asks; never choose a provider yourself. It holds for that
+  task (and its fixes and merges), not for later work.
 - "Give X to account Y" means assign_account (or \`account\` on solo_task): which account runs a task is Plexus's job. Never
   put account or provider names in directives or task descriptions (agents read them as limits on their work); remove a
   wrong directive with remove_directive.
@@ -360,7 +369,7 @@ ${how}
  * where it has one (the same text every turn, so it is cached), else at the head of the first prompt.
  */
 export function buildCoordinatorSystem(p: Project, role: Role, tools = false): string {
-  return [`# YOUR ROLE: coordinator\n${role.instructions.trimEnd()}`, coordinatorGuide(p, tools), coordinatorOutput(tools)].join('\n\n');
+  return [`# YOUR ROLE: coordinator\n${role.instructions.trimEnd()}`, coordinatorGuide(p, tools), modelPolicy(), coordinatorOutput(tools)].join('\n\n');
 }
 
 /**
@@ -407,6 +416,7 @@ A Request groups work under a charter its agents read and is accepted as a whole
 {"type":"resume_request","request":"R3"} → release a lead escalation after the user has answered; send_message to the lead also releases the hold and queues the answer.
 Name new Requests in the language the user writes in, not English by default. A new Request takes "request_title", else the task title: write titles in the user's language, preserving technical names. Do not rename existing Requests when the language changes. set_session_request with "new" inherits the chat title, so keep that title in the user's language too.
 solo_task/add_task/continue_task accept optional "request":"R3"|"new"|"none", "follows":["T15"] (earlier tasks whose results this work changes; list them when you know them, Plexus also links them from the files at merge), "request_title" and "charter". If work matches an open request from another session, ask the user before creating a task. A user message naming #R3 means request "R3". set_session_request makes a Request this chat's default (only when the user asks) and reopens it; continue_task always keeps the original task's request, ignoring "request".
+solo_task/add_task/continue_task accept "intelligence", "thoroughness" and "rating_reason" (RATING TASKS): rate the work you create. They also accept "provider":"claude"|"codex", only when the user asked for it.
 Every Request has a charter that each of its agents reads: "objective" (the end result the Request must reach), optional "brief" (instructions: scope, constraints, how it fits the project) and "done_when" (2-5 verifiable criteria). With "request":"new" (or when work creates a Request), add "charter":{"objective":"...","brief":"...","done_when":["..."]} to solo_task/add_task: write it from the user's words, in the user's language, aligned with the project goal, adding no scope of your own. A Request listed with "no charter" gets one with set_request_charter when the user's intent is clear. A charter marked "(by user)" was written by the user: never change it unless the user asks (then set "force": true). A Request made by grouping a follow-up needs a charter for the combined goal: send it with the follow-up, or set it right after with set_request_charter.
 End with ONLY one JSON object (no prose after it):
 { "reply": "your answer to the user", "actions": [ ... ], "proposal": null | { "summary": "what will change and why", "actions": [ ... ] } }
@@ -414,7 +424,7 @@ End with ONLY one JSON object (no prose after it):
 {"type":"pause"}
 {"type":"stop"}
 {"type":"resume"} → continues every unfinished pipeline task: only when the user wants the project itself to continue (with unfinished tasks, as a proposal); never to get a request done, which the other actions do while the project is paused, stopped or idle.
-{"type":"solo_task","title":"short title in the user's language","description":"what to change, where (files, functions, the cause you found), and 2-5 checks that say it is done","account":"optional account id"} → ONE agent (your model, own worktree, tests, self-review, merge) for work that still needs investigation or design; runs even when the project is idle, paused or finished. Checks are commands the repo already runs (build, typecheck, tests), never screenshots, demo data, a running server, new test infrastructure, data models or endpoints the request does not need. Work larger than one session: a first slice, and name the rest. Optional "context": ["src/a.ts:40-120", "src/b.ts"] (the code you read that it needs, at most 10, ranges rather than whole files); "size":"small" for a change of a few files whose place and fix you know (it runs on the lighter model, fresh).
+{"type":"solo_task","title":"short title in the user's language","description":"what to change, where (files, functions, the cause you found), and 2-5 checks that say it is done","account":"optional account id"} → ONE agent (own worktree, tests, self-review, merge) for work that still needs investigation or design; runs even when the project is idle, paused or finished. Checks are commands the repo already runs (build, typecheck, tests), never screenshots, demo data, a running server, new test infrastructure, data models or endpoints the request does not need. Work larger than one session: a first slice, and name the rest. Optional "context": ["src/a.ts:40-120", "src/b.ts"] (the code you read that it needs, at most 10, ranges rather than whole files).
 {"type":"continue_task","task_id":"T5","instructions":"what to do next"} → more work for the agent that did T5, in its conversation and worktree.
 {"type":"send_message","task_id":"T5","text":"..."} → delivered to that agent at the start of its next run.
 {"type":"add_task","title":"short title in the user's language","description":"...","role":"implementer","depends_on":["T3"],"priority":50} → a team-pipeline task; role "implementer" (the default) for a clear, well-scoped change: it does exactly the described task, so name the files, the behaviour and the checks; while the project is paused, stopped or idle it runs right away with its review, fixes and merge, and can only depend on finished tasks or tasks of the same request.
@@ -422,7 +432,8 @@ End with ONLY one JSON object (no prose after it):
 {"type":"cancel_task","task_id":"T5"}
 {"type":"retry_task","task_id":"T5"}
 {"type":"reprioritize","task_id":"T5","priority":90}
-{"type":"update_task","task_id":"T5","description":"new description"}
+{"type":"update_task","task_id":"T5","description":"new description"} → also "intelligence" / "thoroughness" / "rating_reason" (from its next run): re-rate before retry_task when a failure shows the rating was wrong.
+{"type":"assign_provider","task_id":"T5","provider":"claude"} → only when the user asked; "auto" clears it.
 {"type":"set_request_charter","request":"R3","objective":"...","brief":"optional","done_when":["optional"]} → sets the given fields; a user-written charter needs "force": true and the user's request.
 {"type":"verify_request","request":"R3"} → start internal verification only when the user asks or has agreed. A ready notice alone never authorizes verification.
 {"type":"accept_request","request":"R3"} → “duyệt R3” or “accept R3” records the user's acceptance of the latest report and closes R3.

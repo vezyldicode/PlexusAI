@@ -2,11 +2,12 @@
 // Engine: quota checks, scheduler, context sizes, coordinator chat. Edits that can be changed back save on their own;
 // only things that cannot be undone (remove, delete, reset) ask first. Right-click a tab to reset all of it.
 import { useEffect, useRef, useState } from 'react';
-import { Archive, Blocks, Check, ChevronDown, FolderCog, Gauge, GripVertical, Layers, MessagesSquare, Palette, Plus, RotateCcw, Timer, UserCog, Users, Wrench, X } from 'lucide-react';
+import { Archive, Blocks, Brain, Check, ChevronDown, FolderCog, Gauge, GripVertical, Layers, MessagesSquare, Palette, Plus, RotateCcw, Timer, UserCog, Users, Wrench, X } from 'lucide-react';
 import { api, clock } from './api.ts';
 import type { Account, ModelCatalog, Project, Provider, Role, Skill } from './types.ts';
 import { ContextMenu, Dot, Ic, Meter, type MenuItem } from './ui.tsx';
-import { FALLBACK, effortsFor, useModels } from './models.tsx';
+import { effortsFor, modelOptions, useModels } from './models.tsx';
+import { effortKey, modelKey, type AppConfig } from '../../src/shared/config.ts';
 import { accountItems } from './components/Sidebar.tsx';
 import { USER_COLORS, readUserColor, saveUserColor, readTheme, saveTheme } from './appearance.ts';
 import { EngineSettings, ProjectSettingsPanel, TooltipLayer, engineKeys, resetProjectTab, useConfig, type EngineTab } from './engine-settings.tsx';
@@ -25,6 +26,7 @@ const SECTIONS: { title: string; tabs: TabDef[] }[] = [
     { id: 'project', label: 'Pipeline', icon: FolderCog, tip: 'How a project is built, reviewed and spread over accounts' },
   ] },
   { title: 'Engine', tabs: [
+    { id: 'models', label: 'Models', icon: Brain, tip: 'Which model and effort each task rating means on Claude and Codex' },
     { id: 'quota', label: 'Quota', icon: Gauge, tip: 'Usage checks and when an account rests' },
     { id: 'scheduler', label: 'Scheduler', icon: Timer, tip: 'When tasks start and how long a silent agent may run' },
     { id: 'context', label: 'Context', icon: Layers, tip: 'How much each agent reads, which decides most of the token use' },
@@ -33,7 +35,7 @@ const SECTIONS: { title: string; tabs: TabDef[] }[] = [
   ] },
 ];
 const ALL_TABS = SECTIONS.flatMap(s => s.tabs);
-const ENGINE_TABS: SettingsTab[] = ['quota', 'scheduler', 'context', 'coordinator', 'advanced'];
+const ENGINE_TABS: SettingsTab[] = ['models', 'quota', 'scheduler', 'context', 'coordinator', 'advanced'];
 
 export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, projects, reloadProjects, onError, project, reloadProject, onRunSetup }: {
   tab: SettingsTab; onTab: (t: SettingsTab) => void; onClose: () => void; accounts: Account[]; reloadAccounts: () => void; onError: (e: string) => void;
@@ -102,7 +104,7 @@ export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, 
           <button className="icon-btn settings-close" onClick={onClose} title="Close" aria-label="Close settings"><Ic i={X} /></button>
           <div className="settings-body" key={`${cur.id}-${epoch}`}>
             {tab === 'accounts' && <AccountsSettings accounts={accounts} reload={reloadAccounts} onError={onError} />}
-            {tab === 'roles' && <RolesSettings onError={onError} />}
+            {tab === 'roles' && <RolesSettings onError={onError} config={store.view?.config ?? null} />}
             {tab === 'skills' && <SkillsSettings onError={onError} />}
             {tab === 'archived' && <ArchivedSettings projects={projects} reload={reloadProjects} onError={onError} />}
             {tab === 'appearance' && <AppearanceSettings />}
@@ -316,10 +318,6 @@ function AccountsSettings({ accounts, reload, onError }: { accounts: Account[]; 
 const PROVIDERS = ['claude', 'codex', 'mock'] as const;
 const PROVIDER_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', mock: 'Mock' };
 
-function modelOptions(catalog: ModelCatalog, p: Provider): { id: string; label: string; note?: string }[] {
-  const list = (catalog[p] ?? []).filter(m => !m.hidden);
-  return list.length ? list.map(m => ({ id: m.id, label: m.label || m.id, note: m.description })) : FALLBACK[p].map(id => ({ id, label: id }));
-}
 export function modelLabel(catalog: ModelCatalog, p: Provider, model: string | undefined): string {
   if (!model) return 'default model';
   const w = model.toLowerCase();
@@ -377,7 +375,12 @@ export function ModelEffort({ provider, model, effort, catalog, onModel, onEffor
 }
 
 /** The role's providers as blocks, best first. Drag a block by its grip to change the order. */
-function PreferenceList({ role, set }: { role: Role; set: (p: Partial<Role>) => void }) {
+function PreferenceList({ role, set, config }: { role: Role; set: (p: Partial<Role>) => void; config: AppConfig | null }) {
+  // What "Default" means for this role: its default rating, mapped under Models.
+  const inherited = (p: Provider) => {
+    const m = role.intelligence && modelKey(p, role.intelligence), e = role.thoroughness && effortKey(p, role.thoroughness);
+    return { model: (m && config?.[m]) || undefined, effort: (e && config?.[e]) || undefined };
+  };
   const list = role.providers;
   const catalog = useModels();
   const [open, setOpen] = useState<string | null>(null);
@@ -419,14 +422,14 @@ function PreferenceList({ role, set }: { role: Role; set: (p: Partial<Role>) => 
                   if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); move(i, i + 1); }
                 }}>
                 <span className="pref-name">{PROVIDER_NAME[p] ?? p}</span>
-                <span className="pref-model">{modelLabel(catalog, p, role.models[p])}</span>
-                <span className="pref-effort">{effort ?? 'default effort'}</span>
+                <span className="pref-model">{modelLabel(catalog, p, role.models[p] ?? inherited(p).model)}</span>
+                <span className="pref-effort">{effort ?? inherited(p).effort ?? 'default effort'}</span>
                 <span className="pref-chev"><Ic i={ChevronDown} size={14} /></span>
               </button>
               <button className="icon-btn" title={`Remove ${PROVIDER_NAME[p]}`} aria-label={`Remove ${PROVIDER_NAME[p]}`} onClick={() => remove(p)}><Ic i={X} /></button>
             </div>
             {isOpen && (
-              <ModelEffort provider={p} model={role.models[p]} effort={effort} catalog={catalog}
+              <ModelEffort provider={p} model={role.models[p]} effort={effort} catalog={catalog} inherited={inherited(p)}
                 onModel={m => set({ models: { ...role.models, [p]: m } })}
                 onEffort={v => set({ efforts: { ...role.efforts, [p]: v } })} />
             )}
@@ -444,7 +447,7 @@ function PreferenceList({ role, set }: { role: Role; set: (p: Partial<Role>) => 
 
 const ROLE_NAME = /^[a-z0-9][a-z0-9-]*$/;
 
-function RolesSettings({ onError }: { onError: (e: string) => void }) {
+function RolesSettings({ onError, config }: { onError: (e: string) => void; config: AppConfig | null }) {
   const [roles, setRoles] = useState<Role[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [cur, setCur] = useState<Role | null>(null);
@@ -482,7 +485,7 @@ function RolesSettings({ onError }: { onError: (e: string) => void }) {
     if (!name) return;
     if (!ROLE_NAME.test(name)) { onError('Role names use lowercase letters, digits and dashes, for example security-auditor'); return; }
     if (roles.some(r => r.name === name)) { select(roles.find(r => r.name === name)!); return; }
-    const r: Role = { name, description: '', providers: [], models: {}, efforts: {}, skills: [], writesCode: true, maxRuntimeMin: 60, onlyListed: false, maxParallel: 0, instructions: `You are the ${name}.\n` };
+    const r: Role = { name, description: '', providers: [], models: {}, efforts: {}, intelligence: null, thoroughness: null, skills: [], writesCode: true, maxRuntimeMin: 60, onlyListed: false, maxParallel: 0, instructions: `You are the ${name}.\n` };
     flush();
     api<Role>('PUT', `/api/roles/${name}`, r).then(x => { void load(); setCur(x); setSaved('saved'); }).catch(e => onError(e.message));
   };
@@ -506,7 +509,7 @@ function RolesSettings({ onError }: { onError: (e: string) => void }) {
           <label>Description<input value={cur.description} onChange={e => set({ description: e.target.value })} /></label>
 
           <div className="lbl">Preferred AI<span className="field-note">Best first. Drag to reorder, click to set model and effort</span></div>
-          <PreferenceList role={cur} set={set} />
+          <PreferenceList role={cur} set={set} config={config} />
           <label className="check"><input type="checkbox" checked={cur.onlyListed} disabled={!cur.providers.length} onChange={e => set({ onlyListed: e.target.checked })} />Only use these providers</label>
           <div className="sub pref-note">
             {!cur.providers.length ? 'No preference: any account can run this role'
