@@ -86,7 +86,7 @@ switch (cmd) {
     } else if (sub === 'login') { const r = await api('POST', `/api/accounts/${x}/login`); console.log(r.opened ? 'A login window was opened.' : `Run this in a terminal:\n${r.command}`); }
     else if (sub === 'probe') { const a = await api('POST', `/api/accounts/${x}/probe`); console.log(`${a.id}: ${a.state} 5h ${pct(a.quota?.primary)} week ${pct(a.quota?.secondary)}`); }
     else if (sub === 'enable' || sub === 'disable') { await api('PATCH', `/api/accounts/${x}`, { enabled: sub === 'enable' }); console.log('ok'); }
-    else if (sub === 'remove') { await api('DELETE', `/api/accounts/${x}`); console.log('removed (home folder kept)'); }
+    else if (sub === 'remove') { await api('DELETE', `/api/accounts/${x}`); console.log('removed'); }
     else console.log(help);
     break;
   }

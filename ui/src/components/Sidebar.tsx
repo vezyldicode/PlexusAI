@@ -147,7 +147,7 @@ export function accountItems(a: Account, call: (id: string, pr: Promise<unknown>
       ? [{ label: 'Log in', icon: LogIn, onSelect: extra.onLogin ?? (() => call(a.id, api('POST', `/api/accounts/${a.id}/login`))) }] : []),
     { label: 'Refresh status', icon: RefreshCw, onSelect: () => call(a.id, api('POST', `/api/accounts/${a.id}/probe`)) },
     { label: a.enabled ? 'Disable' : 'Enable', icon: Power, onSelect: () => call(a.id, api('PATCH', `/api/accounts/${a.id}`, { enabled: !a.enabled })) },
-    { label: 'Remove', icon: Trash2, danger: true, onSelect: () => { if (confirm(`Remove ${a.label}? Its login folder is kept on disk.`)) void call(a.id, api('DELETE', `/api/accounts/${a.id}`)); } },
+    { label: 'Remove', icon: Trash2, danger: true, onSelect: () => { if (confirm(`Remove ${a.label}? Its login folder and saved sessions are deleted.`)) void call(a.id, api('DELETE', `/api/accounts/${a.id}`)); } },
   ];
 }
 
