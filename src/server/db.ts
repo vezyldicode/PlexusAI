@@ -111,6 +111,8 @@ const MIGRATIONS: string[] = [
   `ALTER TABLE tasks ADD COLUMN skills TEXT NOT NULL DEFAULT '[]';`,
   // Code a coordinator pointed at for a task (read into its prompt by Plexus).
   `ALTER TABLE tasks ADD COLUMN context TEXT NOT NULL DEFAULT '[]';`,
+  `ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE projects ADD COLUMN archived_status TEXT;`,
 ];
 
 export function getDb(): DatabaseSync {

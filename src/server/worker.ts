@@ -25,6 +25,7 @@ import { checkCommands, checksLine, runChecks } from './checks.ts';
 import { codePack } from './context-pack.ts';
 import { runFiles, taskAttachmentRefs } from './attachments.ts';
 import { ignoredPolicy, setupWorktree } from './worktree-setup.ts';
+import { assertProjectAvailable } from './project-lifecycle.ts';
 
 /** What Plexus copied and installed into the worktree before the agent started. */
 export const SETUP_LOG = `${TASK_DIR}/setup.log`;
@@ -219,6 +220,7 @@ export function normalizeResult(raw: unknown): unknown {
 }
 
 export async function runAttempt(p: Project, task: Task, account: Account): Promise<AttemptOutcome> {
+  assertProjectAvailable(p.id);
   const role = getRole(task.role);
   const adapter = adapterFor(account.provider);
   const ctl = new AbortController();

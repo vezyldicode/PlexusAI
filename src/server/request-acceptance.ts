@@ -5,6 +5,7 @@ import { postMessage } from './projects.ts';
 import { addReview, decideReview, getRequest, hasCharter, listRequests, listReviews, setStage } from './requests.ts';
 import { createTask, getTask, listTasks, setStatus } from './tasks.ts';
 import { leadState } from './request-lead.ts';
+import { assertProjectAvailable } from './project-lifecycle.ts';
 
 const terminal = (t: Task) => ['done', 'failed', 'cancelled'].includes(t.status);
 const settled = (tasks: Task[]) => tasks.every(terminal) && tasks.some(t => t.status === 'done' && t.kind !== 'evaluate' && t.role !== 'lead');
@@ -52,6 +53,7 @@ function start(r: Request, work: Task[], after?: Task) {
 export function verifyRequest(id: string) {
   return transaction(() => {
     const r = getRequest(id);
+    if (r) assertProjectAvailable(r.projectId);
     if (!r || !hasCharter(r) || r.status !== 'open' || (r.stage && r.stage !== 'open' && r.stage !== 'ready'))
       throw new Error('Request is not ready for verification');
     const work = workOf(r);

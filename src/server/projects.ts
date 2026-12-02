@@ -11,7 +11,7 @@ import { deleteTaskAttachments } from './attachments.ts';
 
 function rowToProject(r: any): Project {
   return {
-    id: r.id, name: r.name, path: r.path, goal: r.goal, status: r.status, phase: r.phase, mainBranch: r.main_branch,
+    id: r.id, name: r.name, path: r.path, archived: !!r.archived, goal: r.goal, status: r.status, phase: r.phase, mainBranch: r.main_branch,
     settings: { ...DEFAULT_PROJECT_SETTINGS, ...json<Partial<ProjectSettings>>(r.settings, {}) }, evalRounds: r.eval_rounds, createdAt: r.created_at,
   };
 }
@@ -67,11 +67,11 @@ export function createProject(input: { path: string; name?: string; goal?: strin
   return p;
 }
 
-export function updateProject(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'phase' | 'mainBranch' | 'evalRounds'>> & { settings?: Partial<ProjectSettings> }): Project {
+export function updateProject(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'phase' | 'mainBranch' | 'evalRounds' | 'archived'>> & { settings?: Partial<ProjectSettings> }): Project {
   const p = mustProject(id);
   const settings = { ...p.settings, ...cleanProjectSettings((patch.settings ?? {}) as Record<string, unknown>) };
-  getDb().prepare('UPDATE projects SET name = ?, goal = ?, phase = ?, main_branch = ?, eval_rounds = ?, settings = ? WHERE id = ?')
-    .run(patch.name ?? p.name, patch.goal ?? p.goal, patch.phase ?? p.phase, patch.mainBranch ?? p.mainBranch, patch.evalRounds ?? p.evalRounds, JSON.stringify(settings), id);
+  getDb().prepare('UPDATE projects SET name = ?, goal = ?, phase = ?, main_branch = ?, eval_rounds = ?, settings = ?, archived = ? WHERE id = ?')
+    .run(patch.name ?? p.name, patch.goal ?? p.goal, patch.phase ?? p.phase, patch.mainBranch ?? p.mainBranch, patch.evalRounds ?? p.evalRounds, JSON.stringify(settings), Number(patch.archived ?? p.archived), id);
   if (patch.goal !== undefined) writeMemory(p, 'goal.md', patch.goal);
   const out = mustProject(id);
   bus.emitEvent('project.updated', id, out, patch.phase !== undefined && patch.phase !== p.phase);
@@ -122,12 +122,13 @@ export function setProjectStatus(id: string, status: ProjectStatus): Project {
   return p;
 }
 
-export function deleteProject(id: string): void {
+export function deleteProject(id: string, attachments = true): void {
   const db = getDb();
-  for (const t of listTasks(id)) deleteTaskAttachments(t.id);
+  if (attachments) for (const t of listTasks(id)) deleteTaskAttachments(t.id);
   db.prepare('DELETE FROM tasks WHERE project_id = ?').run(id);
   db.prepare('DELETE FROM messages WHERE project_id = ?').run(id);
-  deleteProjectSessions(id);
+  if (attachments) deleteProjectSessions(id);
+  else db.prepare('DELETE FROM chat_sessions WHERE project_id = ?').run(id);
   db.prepare('DELETE FROM requests WHERE project_id = ?').run(id);
   db.prepare('DELETE FROM events WHERE project_id = ?').run(id);
   db.prepare('DELETE FROM projects WHERE id = ?').run(id);

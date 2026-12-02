@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from 'react';
-import { Copy, FolderOpen, LogIn, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Power, RefreshCw, Settings, Trash2 } from 'lucide-react';
+import { Archive, Copy, FolderOpen, LogIn, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Power, RefreshCw, Settings, Trash2 } from 'lucide-react';
 import { api, timeAgo } from '../api.ts';
 import type { Account, Project } from '../types.ts';
 import { ContextMenu, Dot, Ic, Meter, type MenuItem } from '../ui.tsx';
 import { Mark } from '../onboarding.tsx';
+import { RemoveProjectDialog } from './RemoveProjectDialog.tsx';
 
 interface Props {
   projects: Project[];
@@ -38,14 +39,13 @@ interface Props {
 /** Right-click menu on a project: edit (name and folder), open its folder, copy the path, remove it from Plexus. */
 function useProjectMenu(reload: () => void, onError: (e: string) => void, onEdit: (p: Project) => void) {
   const [menu, setMenu] = useState<{ x: number; y: number; p: Project } | null>(null);
+  const [removing, setRemoving] = useState<Project | null>(null);
   const items = (p: Project): MenuItem[] => [
     { label: 'Edit project…', icon: Pencil, onSelect: () => onEdit(p) },
     { label: 'Open folder', icon: FolderOpen, disabled: p.folderMissing, onSelect: () => void api('POST', `/api/projects/${p.id}/reveal`).catch(e => onError(e.message)) },
     { label: 'Copy path', icon: Copy, onSelect: () => void navigator.clipboard?.writeText(p.path).catch(() => onError('Could not copy to the clipboard')) },
-    { label: 'Remove from Plexus', icon: Trash2, danger: true, onSelect: () => {
-      if (confirm(`Remove ${p.name} from Plexus?\n\nIts tasks, chats and history are deleted. The files in ${p.path} stay on disk.`))
-        void api('DELETE', `/api/projects/${p.id}`).then(reload).catch(e => onError(e.message));
-    } },
+    { label: 'Archive', icon: Archive, onSelect: () => void api('PATCH', `/api/projects/${p.id}`, { archived: true }).then(reload).catch(e => onError(e.message)) },
+    { label: 'Remove from Plexus', icon: Trash2, danger: true, onSelect: () => setRemoving(p) },
   ];
   const bind = (p: Project) => ({
     onContextMenu: (e: React.MouseEvent) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, p }); },
@@ -54,7 +54,10 @@ function useProjectMenu(reload: () => void, onError: (e: string) => void, onEdit
       if (e.key === 'F2') { e.preventDefault(); onEdit(p); }
     },
   });
-  const node = menu && <ContextMenu x={menu.x} y={menu.y} items={items(menu.p)} onClose={() => setMenu(null)} />;
+  const node = <>
+    {menu && <ContextMenu x={menu.x} y={menu.y} items={items(menu.p)} onClose={() => setMenu(null)} />}
+    {removing && <RemoveProjectDialog project={removing} onClose={() => setRemoving(null)} onRemoved={reload} />}
+  </>;
   return { bind, node, menuFor: menu?.p.id };
 }
 

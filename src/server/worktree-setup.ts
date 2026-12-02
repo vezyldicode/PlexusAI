@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { commitUntrack, commitUntrackOnBranch, git, worktreeOf } from './util/git.ts';
 import { childEnv, killTree } from './util/proc.ts';
 
@@ -320,3 +320,11 @@ export async function setupWorktree(repo: string, wt: string, logFile: string,
 }
 
 const installing = new Map<string, Promise<void>>();
+
+/** Includes installs that a coordinator workspace call left running in the background. */
+export function worktreeSetupBusy(root: string): boolean {
+  return [...installing.keys()].some(wt => {
+    const path = relative(root, wt);
+    return !path || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path));
+  });
+}

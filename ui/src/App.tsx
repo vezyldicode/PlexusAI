@@ -73,12 +73,13 @@ export default function App() {
 
   useEffect(() => { if (selected) store('plexus.project', selected); setTabs([]); setActive(COORDINATOR); }, [selected]);
   useEffect(() => { store('plexus.view', view); }, [view]);
+  const visibleProjects = s.projects.filter(p => !p.archived);
   useEffect(() => {
-    if (!selected && s.projects.length) setSelected(s.projects[0].id);
-    if (selected && s.projects.length && !s.projects.some(p => p.id === selected)) setSelected(s.projects[0]?.id ?? null);
-  }, [s.projects, selected]);
+    if (!s.loaded) return;
+    if (!selected || !visibleProjects.some(p => p.id === selected)) setSelected(visibleProjects[0]?.id ?? null);
+  }, [s.loaded, s.projects, selected]);
 
-  const d = s.detail;
+  const d = selected && s.detail?.project.id === selected && !s.detail.project.archived && visibleProjects.some(p => p.id === selected) ? s.detail : null;
   const showChat = !!d;
   const mode: 'docked' | 'auto' | 'overlay' = narrow ? 'overlay' : pinned ? 'docked' : 'auto';
   const chatVisible = showChat && (mode === 'docked' || !!peek);
@@ -122,7 +123,7 @@ export default function App() {
   const isRail = tiny ? !tinyOpen : collapsed;
   const leftPeek = collapsed && !tiny && leftHover;
   const sideProps = {
-    projects: s.projects, accounts: s.accounts, connected: s.connected, selected,
+    projects: visibleProjects, accounts: s.accounts, connected: s.connected, selected,
     onMouseEnter: leftHoverIn, onMouseLeave: leftHoverOut, onCollapse: collapse, onExpand: expand,
     onProject: (id: string) => { setSelected(id); setTinyOpen(false); }, onNew: () => setShowNew(true), onEdit: (pr: Project) => { setEditing(pr.id); setTinyOpen(false); },
     onSettings: (t?: SettingsTab) => { setSettings(t ?? 'accounts'); setTinyOpen(false); },
@@ -174,7 +175,7 @@ export default function App() {
       )}
       {showNew && <NewProjectDialog onClose={() => setShowNew(false)} onCreated={id => { setShowNew(false); setSelected(id); s.loadProjects(); }} onError={s.setError} />}
       {editingProject && <EditProjectDialog project={editingProject} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); void s.loadProjects(); s.loadDetail(); }} onError={s.setError} />}
-      {settings && <SettingsDialog tab={settings} onTab={setSettings} onClose={() => setSettings(null)} accounts={s.accounts} reloadAccounts={s.loadAccounts} onError={s.setError}
+      {settings && <SettingsDialog tab={settings} onTab={setSettings} onClose={() => setSettings(null)} accounts={s.accounts} reloadAccounts={s.loadAccounts} projects={s.projects} reloadProjects={s.loadProjects} onError={s.setError}
         project={d?.project ?? null} reloadProject={() => { s.loadDetail(); void s.loadProjects(); }} onRunSetup={() => { setSettings(null); setShowSetup(true); }} />}
       {showSetup && <Onboarding accounts={s.accounts} reloadAccounts={s.loadAccounts} onDone={finishSetup} onError={s.setError} />}
       {!bootGone && <Boot leaving={booted} />}

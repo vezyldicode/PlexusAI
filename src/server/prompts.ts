@@ -309,6 +309,9 @@ ${metaBlock(role, t)}`;
 
 export interface StatusDigest { tasks: string; accounts: string; events: string; counts: string; requests?: string }
 
+/** Ends every coordinator turn: the role says it once, but the long English prompt and tool output outweighed it there. */
+const REPLY_LANGUAGE = `Write "reply" and the proposal summary in the language the user writes in: that of the USER MESSAGE above, or of their earlier messages when it is only a command or pasted text.`;
+
 const COORDINATOR_META = `<!-- plexus-meta\nrole: coordinator\nkind: coordinator\ntask_id: chat\nresult_file: none\n-->`;
 const statusSection = (p: Project, status: StatusDigest, title = 'STATUS') =>
   `# ${title}\nProject status: ${p.status} · phase: ${p.phase}\nTask counts: ${status.counts}${status.requests ? `\n\n## Requests\n${status.requests}` : ''}\n\n## Tasks\n${status.tasks}\n\n## Accounts\n${status.accounts}\n\n## Recent events\n${status.events}`;
@@ -370,7 +373,7 @@ export function buildCoordinatorTurnPrompt(p: Project, status: StatusDigest, new
     statusSection(p, status, 'STATUS (changes since your last reply)'),
     news.length ? `# NEW SINCE YOUR LAST REPLY\n${news.map(fmtMsg).join('\n')}` : '',
     `USER MESSAGE:\n${userText}\n---`,
-    tools ? 'Use the plexus tools only where the answer needs them; answer with the OUTPUT JSON as before.' : 'Answer with the OUTPUT JSON as before.',
+    tools ? `Use the plexus tools only where the answer needs them; answer with the OUTPUT JSON as before. ${REPLY_LANGUAGE}` : `Answer with the OUTPUT JSON as before. ${REPLY_LANGUAGE}`,
   ].filter(Boolean).join('\n\n');
 }
 
@@ -385,7 +388,7 @@ export function buildCoordinatorPrompt(p: Project, status: StatusDigest, history
     statusSection(p, status),
     `# CHAT HISTORY\n${hist || '(empty)'}`,
     `USER MESSAGE:\n${userText}\n---`,
-    'Answer with the JSON described under OUTPUT in your instructions.',
+    `Answer with the JSON described under OUTPUT in your instructions. ${REPLY_LANGUAGE}`,
   ].filter(Boolean).join('\n\n');
 }
 

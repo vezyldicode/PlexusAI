@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { assertProjectAvailable, removingProjects } from './project-lifecycle.ts';
 import { join, relative } from 'node:path';
 import type { Account, AgentResult, Project, Task } from '../shared/types.ts';
 import { listAccounts, releaseCooldowns } from './accounts.ts';
@@ -158,7 +159,7 @@ export class Orchestrator {
     this.stopped = false;
     // Recovery: anything "running" when the daemon stopped is resumable work.
     const db = getDb();
-    const stale = db.prepare(`SELECT id FROM tasks WHERE status = 'running'`).all() as any[];
+    const stale = db.prepare(`SELECT id FROM tasks WHERE status = 'running' AND project_id IN (SELECT id FROM projects WHERE archived = 0)`).all() as any[];
     for (const r of stale) updateTask(r.id, { status: 'interrupted', accountId: null, error: 'daemon restarted while running' });
     this.loop();
     void this.pruneBranches();
@@ -175,10 +176,22 @@ export class Orchestrator {
   /** Wait until no attempt is in flight (tests). */
   async idle() { while (this.inflight.size) await Promise.allSettled([...this.inflight]); }
 
+  /** Includes outcome processing and a scheduler pass that may already have read the project. */
+  projectBusy(id: string): boolean {
+    return this.ticking || !!this.processing.get(id) || listTasks(id).some(t => running.has(t.id));
+  }
+
   // ---------------- project control ----------------
 
   /** `sessionId` is the chat session the user acted from: project-level notices go there (see chat.ts routeSession). */
   async startProject(id: string, sessionId?: string | null): Promise<Project> {
+    assertProjectAvailable(id);
+    this.processing.set(id, (this.processing.get(id) ?? 0) + 1);
+    try { return await this.startProjectNow(id, sessionId); }
+    finally { this.processing.set(id, (this.processing.get(id) ?? 1) - 1); }
+  }
+
+  private async startProjectNow(id: string, sessionId?: string | null): Promise<Project> {
     setControlSession(id, sessionId);
     let p = mustProject(id);
     mustFolder(p);
@@ -234,6 +247,7 @@ export class Orchestrator {
   }
 
   resume(id: string, sessionId?: string | null) {
+    assertProjectAvailable(id);
     setControlSession(id, sessionId);
     const p = mustProject(id);
     mustFolder(p);
@@ -266,6 +280,7 @@ export class Orchestrator {
   retryTask(id: string) {
     const t = getTask(id);
     if (!t) throw new Error('no such task');
+    assertProjectAvailable(t.projectId);
     if (t.role === 'lead' && t.requestId) resumeLead(t.requestId);
     setStatus(id, 'pending', { attempts: 0, error: null });
     void this.tick();
@@ -289,6 +304,7 @@ export class Orchestrator {
   sendMessage(id: string, text: string): Task {
     const t = getTask(id);
     if (!t) throw new Error('no such task');
+    assertProjectAvailable(t.projectId);
     if (t.role === 'lead' && t.requestId) resumeLead(t.requestId);
     const out = updateTask(t.id, { inbox: [...t.inbox, text.trim()] });
     if (t.status === 'blocked') { setStatus(t.id, 'pending', { error: null }); void this.tick(); }
@@ -302,6 +318,7 @@ export class Orchestrator {
   continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[], follows?: string[]): Task {
     const prev = getTask(id);
     if (!prev) throw new Error('no such task');
+    assertProjectAvailable(prev.projectId);
     validateTaskAttachments(sessionId, attachments);
     const session = sessionId ? mustSession(sessionId) : null;
     if (session && session.projectId !== prev.projectId) throw new Error('chat session belongs to another project');
@@ -346,6 +363,7 @@ export class Orchestrator {
    * while one is in place changes nothing, so callers check the holder first.
    */
   holdMain(projectId: string, owner: string | null = null, maxMs = appConfig().mainHoldMin * 60_000): Promise<void> {
+    assertProjectAvailable(projectId);
     if (this.mainHolds.has(projectId)) return Promise.resolve();
     const prev = this.mergeLocks.get(projectId) ?? Promise.resolve();
     let release!: () => void;
@@ -402,14 +420,17 @@ export class Orchestrator {
 
   /** Merge a branch the coordinator worked on (its own worktree) through the same queue as task merges. */
   mergeCoordinatorBranch(p: Project, branch: string, message: string): Promise<{ ok: boolean; detail: string }> {
+    assertProjectAvailable(p.id);
+    this.processing.set(p.id, (this.processing.get(p.id) ?? 0) + 1);
     const prev = this.mergeLocks.get(p.id) ?? Promise.resolve();
     const next = prev.catch(() => {}).then(async () => {
+      assertProjectAvailable(p.id);
       const r = await mergeIntoBase(p, branch, message);
       this.reportSync(p, r);
       return { ok: r.ok, detail: r.ok ? 'merged' : `${r.conflict ? 'conflict' : 'failed'}: ${r.detail}` };
     });
     this.mergeLocks.set(p.id, next.catch(() => {}));
-    return next;
+    return next.finally(() => this.processing.set(p.id, (this.processing.get(p.id) ?? 1) - 1));
   }
 
   // ---------------- scheduler ----------------
@@ -420,6 +441,7 @@ export class Orchestrator {
     try {
       releaseCooldowns();
       for (const p of listProjects()) {
+        if (p.archived || removingProjects.has(p.id)) continue;
         // No folder, no agent can start there: a running pipeline pauses once with the reason, chat requests wait.
         const missing = folderProblem(p);
         if (missing) {
@@ -472,6 +494,7 @@ export class Orchestrator {
 
   /** `adhocOnly`: the project pipeline is not running; only chat requests (adhoc tasks and their review / fix / conflict tasks) may start. */
   private schedule(p: Project, adhocOnly = false) {
+    if (getProject(p.id)?.archived || removingProjects.has(p.id)) return;
     const all = listTasks(p.id);
     if (!this.processing.get(p.id)) refreshRequests(p.id, all);
     const active = all.filter(t => t.status === 'running');
@@ -544,7 +567,7 @@ export class Orchestrator {
   accountAvailable(accountId: string, label: string) {
     for (const [pid] of this.waiting) {
       const p = getProject(pid);
-      if (p?.status !== 'running') continue;
+      if (p?.status !== 'running' || p.archived || removingProjects.has(pid)) continue;
       postMessage(pid, 'system', `${label} is available again. Continuing.`, { level: 'done' });
       this.lastNoAccountNotice.delete(pid);
     }
@@ -553,6 +576,10 @@ export class Orchestrator {
 
   private async launch(p: Project, t: Task, a: Account) {
     const out = await runAttempt(p, t, a);
+    if (removingProjects.has(p.id) || getProject(p.id)?.archived) {
+      if (getTask(t.id)?.status === 'running') updateTask(t.id, { status: 'interrupted', accountId: null, error: 'project stopped' });
+      return;
+    }
     this.processing.set(p.id, (this.processing.get(p.id) ?? 0) + 1);
     try { await this.handleOutcome(t.id, a, out); }
     catch (e: any) {
@@ -841,10 +868,14 @@ export class Orchestrator {
   /** Startup sweep: branches of finished tasks that an earlier version (or a failed worktree removal) left behind. */
   private async pruneBranches() {
     for (const p of listProjects()) {
+      if (getProject(p.id)?.archived !== false || removingProjects.has(p.id)) continue;
       if (folderProblem(p)) continue;
-      const keep = new Set(listTasks(p.id).filter(t => t.branch && ACTIVE.includes(t.status)).map(t => t.branch!));
-      const gone = await pruneTaskBranches(p.path, baseRef(p), keep).catch(() => [] as string[]);
-      if (gone.length) bus.emitEvent('branches.pruned', p.id, { branches: gone });
+      this.processing.set(p.id, (this.processing.get(p.id) ?? 0) + 1);
+      try {
+        const keep = new Set(listTasks(p.id).filter(t => t.branch && ACTIVE.includes(t.status)).map(t => t.branch!));
+        const gone = await pruneTaskBranches(p.path, baseRef(p), keep).catch(() => [] as string[]);
+        if (gone.length) bus.emitEvent('branches.pruned', p.id, { branches: gone });
+      } finally { this.processing.set(p.id, (this.processing.get(p.id) ?? 1) - 1); }
     }
   }
 
@@ -946,6 +977,7 @@ export class Orchestrator {
   }
 
   private async doMerge(p: Project, t: Task) {
+    if (p.archived || removingProjects.has(p.id)) return;
     if (!t.branch) { setStatus(t.id, 'done'); this.markChainDone(t); return; }
     const links = await this.inferredFollows(p, t);
     const r = await mergeIntoBase(p, t.branch, `merge ${shortId(t)}: ${t.title}`);

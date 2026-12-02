@@ -12,7 +12,7 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(j.error ?? `HTTP ${r.status}`), j);
   return j as T;
 }
 

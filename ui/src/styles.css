@@ -796,6 +796,19 @@ textarea.tall { min-height: 320px; font-family: var(--mono); font-size: 13px; }
 .move-gone { margin-left: 8px; font-family: var(--sans); color: var(--warn); }
 .dialog-points { margin: 0; padding-left: 16px; display: grid; gap: 8px; font-size: 13px; color: var(--text-2); }
 .callout.warn { margin: 16px 0 4px; padding: 8px 12px; border-left: 2px solid var(--warn); border-radius: 0 8px 8px 0; background: rgba(var(--warn-rgb), 0.08); font-size: 13px; color: var(--text); }
+
+/* Remove project: what to delete */
+.removal-note { font-size: 13px; color: var(--text-2); overflow-wrap: anywhere; }
+.removal-note .mono { font-size: 12px; color: var(--text); }
+.removal-options { display: grid; gap: 8px; margin: 16px 0; }
+.removal-option { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 12px; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; transition: background-color var(--fast) var(--ease), border-color var(--fast) var(--ease); }
+.removal-option:hover { border-color: var(--line-strong); }
+.removal-option.on { background: var(--raised); border-color: var(--line-strong); }
+.removal-option input { width: 16px; height: 16px; margin: 2px 0 0; padding: 0; accent-color: var(--accent); cursor: inherit; }
+.removal-option.danger input { accent-color: var(--bad); }
+.removal-title { display: block; font-weight: 500; color: var(--text); }
+.removal-desc { display: block; margin-top: 4px; font-size: 12px; line-height: 16px; color: var(--text-2); }
+.removal-left { margin: 12px 0 0; padding: 0; list-style: none; display: grid; gap: 8px; font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
 .drawer { width: min(860px, 92vw); height: 100%; overflow: auto; padding: 24px; background: var(--card); border-left: 1px solid var(--line-strong); }
 
 /* ---------------------------------------------------------------- narrow windows */

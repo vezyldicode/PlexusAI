@@ -160,6 +160,12 @@ test('static instructions go in the system prompt, the variable part in the user
   assert.match(turn, /only where the answer needs them/);
 });
 
+test('every coordinator turn ends with the reply language, right after the user message', () => {
+  const rule = /USER MESSAGE:\nxin chào\n---\n\n.*in the language the user writes in: that of the USER MESSAGE above[^\n]*$/;
+  assert.match(buildCoordinatorPrompt(p, statusDigest(p.id), [], 'xin chào'), rule);
+  for (const tools of [true, false]) assert.match(buildCoordinatorTurnPrompt(p, statusDigest(p.id), [], 'xin chào', tools), rule);
+});
+
 test('the Claude CLI gets the system prompt on every coordinator turn, other CLIs at the head of the first prompt', () => {
   const system = 'SYS';
   assert.deepEqual(systemArgs({ system }).slice(0, 2), ['--append-system-prompt', 'SYS']);
