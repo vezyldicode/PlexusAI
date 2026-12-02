@@ -36,16 +36,22 @@ try {
   await settle();
   for (let cycle = 0; cycle < 2; cycle++) {
     const before = await measure();
-    await page.locator('.edge-peek').hover();
-    sameCenter(before, await measure()); // Hover overlays do not resize the viewport.
-    await page.getByRole('button', { name: 'Keep chat open', exact: true }).click();
+    if (cycle === 0) {
+      await page.locator('.edge-peek').hover();
+      sameCenter(before, await measure()); // Hover overlays do not resize the viewport.
+      await page.getByRole('button', { name: 'Keep chat open', exact: true }).click();
+    } else {
+      // One click on Show chat docks the chat; nothing else is needed.
+      await page.getByRole('button', { name: 'Show chat', exact: true }).click();
+      assert.equal(await page.getByRole('button', { name: 'Keep chat open', exact: true }).count(), 0);
+    }
     await page.waitForFunction(() => document.querySelector('.net').clientWidth === 776);
     await settle();
     const pinned = await measure();
     assert.equal(pinned.width, before.width - 400);
     assert.equal(pinned.mainWidth, pinned.width);
     sameCenter(before, pinned);
-    await page.getByRole('button', { name: 'Auto-hide chat', exact: true }).click();
+    await page.getByRole('button', { name: 'Hide chat', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.net').clientWidth === 1176);
     await settle();
     const unpinned = await measure();

@@ -39,7 +39,6 @@ export default function App() {
   const [active, setActive] = useState<string>(COORDINATOR);
 
   const [collapsed, setCollapsed] = useStored('plexus.left.collapsed', false);
-  const [leftHover, setLeftHover] = useState(false);
   const [leftW, setLeftW] = useStored('plexus.left.width', LEFT.def);
   const [rightW, setRightW] = useStored('plexus.right.width', RIGHT.def);
   const [pinned, setPinned] = useStored('plexus.chat.pinned', true);
@@ -100,13 +99,9 @@ export default function App() {
     });
   }, []);
 
-  // The sidebar button only folds the sidebar; the chat panel keeps its own pin (its own button).
-  const collapse = () => { if (tiny) { setTinyOpen(false); return; } setLeftHover(false); setCollapsed(true); };
-  const expand = () => { if (tiny) { setTinyOpen(true); return; } setLeftHover(false); setCollapsed(false); };
-  const leftLeaveTimer = useRef<number>(undefined);
-  const leftHoverIn = () => { clearTimeout(leftLeaveTimer.current); if (collapsed && !tiny) setLeftHover(true); };
-  const leftHoverOut = () => { clearTimeout(leftLeaveTimer.current); leftLeaveTimer.current = window.setTimeout(() => setLeftHover(false), 280); };
-  useEffect(() => () => clearTimeout(leftLeaveTimer.current), []);
+  // The sidebar button folds the sidebar and the Plexus logo on the rail opens it (hover never does); the chat panel keeps its own pin (its own button).
+  const collapse = () => { if (tiny) { setTinyOpen(false); return; } setCollapsed(true); };
+  const expand = () => { if (tiny) { setTinyOpen(true); return; } setCollapsed(false); };
 
   // A hover peek ends a moment after the pointer leaves the panel, so a slip off the edge doesn't close it.
   const leaveTimer = useRef<number>(undefined);
@@ -121,27 +116,28 @@ export default function App() {
 
   const editingProject = editing ? s.projects.find(x => x.id === editing) ?? null : null;
   const isRail = tiny ? !tinyOpen : collapsed;
-  const leftPeek = collapsed && !tiny && leftHover;
   const sideProps = {
     projects: visibleProjects, accounts: s.accounts, connected: s.connected, selected,
-    onMouseEnter: leftHoverIn, onMouseLeave: leftHoverOut, onCollapse: collapse, onExpand: expand,
+    onCollapse: collapse, onExpand: expand,
     onProject: (id: string) => { setSelected(id); setTinyOpen(false); }, onNew: () => setShowNew(true), onEdit: (pr: Project) => { setEditing(pr.id); setTinyOpen(false); },
     onSettings: (t?: SettingsTab) => { setSettings(t ?? 'accounts'); setTinyOpen(false); },
     reloadProjects: s.loadProjects, reloadAccounts: s.loadAccounts, onError: s.setError,
   };
   const lw = clamp(leftW, LEFT.min, LEFT.max);
   const rw = clamp(rightW, RIGHT.min, RIGHT.max);
-  const chatToggle = mode !== 'docked' && (
-    <button className="icon-btn" onClick={() => setPeek(p => (p ? false : 'sticky'))} title={chatVisible ? 'Hide chat' : 'Show chat'} aria-pressed={chatVisible}><Ic i={MessageSquare} /></button>
-  );
+  // Wide window: the button docks the chat (the panel's own button hides it again). Narrow: it opens the overlay.
+  const pin = () => { setPinned(true); setPeek(false); };
+  const chatToggle = mode === 'auto'
+    ? <button className="icon-btn" onClick={pin} title="Show chat"><Ic i={MessageSquare} /></button>
+    : mode === 'overlay' && <button className="icon-btn" onClick={() => setPeek(p => (p ? false : 'sticky'))} title={chatVisible ? 'Hide chat' : 'Show chat'} aria-pressed={chatVisible}><Ic i={MessageSquare} /></button>;
 
   return (
-    <div className={`app ${isRail ? 'left-rail' : ''} ${showChat && mode === 'docked' ? 'chat-docked' : ''}`}
+    <div className={`app ${isRail || tiny ? 'left-rail' : ''} ${showChat && mode === 'docked' ? 'chat-docked' : ''}`}
       style={{ '--left-w': `${lw}px`, '--right-w': `${rw}px` } as React.CSSProperties}>
-      <Sidebar {...sideProps} collapsed={isRail} overlay={tiny && tinyOpen}
+      {/* The rail stays underneath; the full sidebar stays mounted off-screen and slides over it when opened. */}
+      <Sidebar {...sideProps} rail shown={isRail} overlay={false} />
+      <Sidebar {...sideProps} rail={false} shown={!isRail} overlay={tiny}
         resizer={!tiny && <Resizer side="right" width={lw} min={LEFT.min} max={LEFT.max} onWidth={setLeftW} onReset={() => setLeftW(LEFT.def)} label="Resize sidebar" />} />
-      {/* Collapsed: the full sidebar stays mounted off-screen and slides in over the rail on hover, like the chat panel. */}
-      {collapsed && !tiny && <Sidebar {...sideProps} collapsed={false} overlay={false} hovered shown={leftPeek} />}
       {tiny && tinyOpen && <div className="scrim" onClick={() => setTinyOpen(false)} />}
 
       <main className="main">
@@ -168,8 +164,8 @@ export default function App() {
 
       {showChat && mode !== 'docked' && !peek && <div className="edge-peek" onMouseEnter={hoverIn} aria-hidden />}
       {showChat && (
-        <ChatPanel s={s} detail={d!} visible={chatVisible} mode={mode} tabs={tabs} active={active} onActivate={setActive} onClose={close}
-          onPin={() => { setPinned(true); setPeek(false); }} onUnpin={() => { setPinned(false); setPeek(false); }} onHide={() => setPeek(false)}
+        <ChatPanel s={s} detail={d!} visible={chatVisible} mode={mode} tabs={tabs} active={active} onActivate={open} onClose={close}
+          onPin={pin} onUnpin={() => { setPinned(false); setPeek(false); }} onHide={() => setPeek(false)}
           onMouseEnter={mode !== 'docked' ? hoverIn : undefined} onMouseLeave={mode !== 'docked' ? hoverOut : undefined}
           resizer={<Resizer side="left" width={rw} min={RIGHT.min} max={RIGHT.max} onWidth={setRightW} onReset={() => setRightW(RIGHT.def)} label="Resize chat" />} />
       )}

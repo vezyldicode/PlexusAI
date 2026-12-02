@@ -362,6 +362,16 @@ export interface ChatStep { kind: 'text' | 'tool'; text: string }
  */
 export interface ChatActivity { tools: string[]; plan: PlanItem[] | null; steps?: ChatStep[] }
 
+/** Stored with a completion notice so the chat keeps the agent's answer even if the task changes later. */
+export interface TaskReportSnapshot {
+  task: string;
+  title: string;
+  status: AgentResult['status'];
+  summary: string;
+  issues: string[];
+  followUps: string[];
+}
+
 export interface ChatMessage {
   id: number;
   projectId: string;

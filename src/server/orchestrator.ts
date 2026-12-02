@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { assertProjectAvailable, removingProjects } from './project-lifecycle.ts';
 import { join, relative } from 'node:path';
-import type { Account, AgentResult, Project, Task } from '../shared/types.ts';
+import type { Account, AgentResult, Project, Task, TaskReportSnapshot } from '../shared/types.ts';
 import { listAccounts, releaseCooldowns } from './accounts.ts';
 import { mustSession, setControlSession, updateSession } from './chat.ts';
 import { getRequest, reopenRequest } from './requests.ts';
@@ -690,6 +690,11 @@ export class Orchestrator {
 
   private reportedRequests = new Set<string>();
 
+  private taskReport(t: Task, r: AgentResult | null): TaskReportSnapshot {
+    return { task: shortId(t), title: t.title, status: r?.status ?? 'done', summary: r?.summary ?? '',
+      issues: r?.issues ?? [], followUps: r?.follow_up_tasks.map(f => f.title) ?? [] };
+  }
+
   /** A chat request done by team roles (build/custom with its review, fixes, merge) is finished: tell the chat. */
   private reportRequestDone(p: Project, t: Task) {
     let root = t;
@@ -698,7 +703,7 @@ export class Orchestrator {
     this.reportedRequests.add(root.id);
     const r = root.result;
     postMessage(p.id, 'agent', `${shortId(root)} "${root.title}" finished${r ? ` (${r.status}): ${r.summary || '(no summary given)'}` : '.'}`,
-      { taskId: root.id, level: 'done' });
+      { taskId: root.id, level: 'done', report: this.taskReport(root, r) });
   }
 
   private createArchitect(p: Project, after: Task | null) {
@@ -816,7 +821,7 @@ export class Orchestrator {
     if (t.adhoc) {
       const fu = r.follow_up_tasks.length ? `\nSuggested follow-ups (not started): ${r.follow_up_tasks.map(f => f.title).join('; ')}` : '';
       postMessage(p.id, 'agent', `${shortId(t)} "${t.title}" finished (${r.status}): ${r.summary || '(no summary given)'}${fu}\n` +
-        `To give this agent more work in the same context: continue_task ${shortId(t)}.`, { taskId: t.id, level: 'done' });
+        `To give this agent more work in the same context: continue_task ${shortId(t)}.`, { taskId: t.id, level: 'done', report: this.taskReport(t, r) });
       return;
     }
     const cur = mustProject(p.id);

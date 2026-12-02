@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowUp, Check, ChevronDown, ChevronRight, Download, FileText, Paperclip, PanelRightClose, PanelRightOpen, Pencil, Plus, RotateCcw, Square, Trash2, X, type LucideIcon } from 'lucide-react';
+import { ArrowUp, ArrowUpRight, Check, ChevronDown, ChevronRight, Download, FileText, Paperclip, PanelRightClose, PanelRightOpen, Pencil, Plus, RotateCcw, Square, Trash2, X, type LucideIcon } from 'lucide-react';
 import { api, clock, timeAgo, token, sendChatCommand, sendAgentCommand } from '../api.ts';
 import type { LiveActivity, ProjectDetail, Plexus } from '../store.ts';
 import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project, Provider, Role, RunTiming, Task, TaskModelInfo, TokenUsage } from '../types.ts';
 import { ContextMenu, Dot, Ic, label, Tokens, UsageBreakdown, fmtTokens } from '../ui.tsx';
 import { ComposerGrip, useDraft, useStored } from '../layout.tsx';
 import { COORDINATOR } from '../network/layout.ts';
+import { taskReportOf } from '../task-report.ts';
 import { groupEvents, parsePlan, PlanCard, ToolGroup } from '../activity.tsx';
 import { effortsFor, shownModel, useModels } from '../models.tsx';
 import { ModelEffort, modelLabel } from '../settings.tsx';
@@ -46,13 +47,13 @@ export function ChatPanel({ s, detail, visible, mode, tabs, active, onActivate, 
       <Conversations project={detail.project} s={s} tabs={tabs} byId={byId} active={onCoordinator ? COORDINATOR : active} viewing={viewing}
         onActivate={onActivate} onClose={onClose}
         tools={<>
-          {mode === 'docked' && <button className="icon-btn" title="Auto-hide chat" aria-label="Auto-hide chat" onClick={onUnpin}><Ic i={PanelRightClose} /></button>}
+          {mode === 'docked' && <button className="icon-btn" title="Hide chat" aria-label="Hide chat" onClick={onUnpin}><Ic i={PanelRightClose} /></button>}
           {mode === 'auto' && <button className="icon-btn" title="Keep chat open" aria-label="Keep chat open" onClick={onPin}><Ic i={PanelRightOpen} /></button>}
           {mode === 'overlay' && <button className="icon-btn" title="Close chat" aria-label="Close chat" onClick={() => { s.leaveSession(); onHide(); }}><Ic i={X} /></button>}
         </>} />
       {onCoordinator
         ? <CoordinatorChat key={s.sessionId ?? ''} project={detail.project} accounts={s.accounts} sessionId={s.sessionId} messages={s.messages} s={s} tasks={detail.tasks} thinking={s.sessionId ? s.thinking[s.sessionId] ?? null : null}
-            live={s.sessionId ? s.live[s.sessionId] ?? null : null} onError={s.setError} reload={s.loadDetail} />
+            live={s.sessionId ? s.live[s.sessionId] ?? null : null} onActivate={onActivate} onError={s.setError} reload={s.loadDetail} />
         : byId.get(active)!.kind === 'coordinator'
           ? <CoordinatorRecord key={active} task={byId.get(active)!} />
           : <AgentChat key={active} task={byId.get(active)!} info={detail.models?.[active]} accounts={s.accounts} logTick={s.logTick} s={s} tasks={detail.tasks} onActivate={onActivate} onError={s.setError} reload={s.loadDetail} />}
@@ -383,7 +384,7 @@ function Elapsed({ since }: { since: number }) {
   return <span className="num">{s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`}</span>;
 }
 
-function CoordinatorChat({ project, accounts, sessionId, messages, s, tasks, thinking, live, onError, reload }: { project: Project; accounts: Account[]; sessionId: string | null; messages: ChatMessage[]; s: Plexus; tasks: Task[]; thinking: string | null; live: LiveActivity | null; onError: (e: string) => void; reload: () => void }) {
+function CoordinatorChat({ project, accounts, sessionId, messages, s, tasks, thinking, live, onActivate, onError, reload }: { project: Project; accounts: Account[]; sessionId: string | null; messages: ChatMessage[]; s: Plexus; tasks: Task[]; thinking: string | null; live: LiveActivity | null; onActivate: (id: string) => void; onError: (e: string) => void; reload: () => void }) {
   const [text, setText] = useDraft(sessionId);
   const box = useRef<ComposerBox>(null);
   const area = useRef<HTMLDivElement>(null);
@@ -424,6 +425,16 @@ function CoordinatorChat({ project, accounts, sessionId, messages, s, tasks, thi
         {messages.map(m => {
           const prop = m.meta?.proposal as any;
           const level = (m.meta?.level as string) ?? '';
+          const report = taskReportOf(m, tasks);
+          if (report) return (
+            <div key={m.id} className="task-report">
+              <div className="task-report-head"><span className="num">{report.task}</span><span className={`task-report-status ${report.status}`}>{label(report.status)}</span>{tasks.some(t => t.id === m.meta?.taskId) && <button className="icon-btn" title="Open task" aria-label="Open task" onClick={() => onActivate(m.meta!.taskId as string)}><Ic i={ArrowUpRight} size={14} /></button>}<span className="msg-meta num">{clock(m.createdAt)}</span></div>
+              <div className="task-report-title">{report.title}</div>
+              {report.summary && <Markdown className="msg-text" text={report.summary} />}
+              {report.issues.length > 0 && <details className="fold"><summary><Ic i={ChevronRight} size={14} />Open issues ({report.issues.length})</summary><ul className="fold-list">{report.issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul></details>}
+              {report.followUps.length > 0 && <details className="fold"><summary><Ic i={ChevronRight} size={14} />Suggested follow-ups ({report.followUps.length})</summary><ul className="fold-list">{report.followUps.map((followUp, i) => <li key={i}>{followUp}</li>)}</ul></details>}
+            </div>
+          );
           // Your message, and under it the prompt Plexus turned it into (when that turn's log exists).
           if (m.author === 'user' && typeof m.meta?.promptChars === 'number') return (
             <div key={m.id} className="ask">
