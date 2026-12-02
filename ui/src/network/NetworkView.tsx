@@ -107,10 +107,24 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
     setView({ k, x: fitsX ? (el.clientWidth - g.width * k) / 2 : pad, y: fitsY ? (el.clientHeight - g.height * k) / 2 : pad });
   };
   useEffect(() => {
-    // Fit once per project, and again whenever the graph outgrows the screen at the current zoom.
+    // Fit once per project; resizing below preserves the user's pan and zoom.
     const key = detail.project.id;
     if (fitted.current !== key) { fitted.current = key; fit(); }
   }, [detail.project.id, g.width, g.height]);
+
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    let width = el.clientWidth, height = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const dx = (el.clientWidth - width) / 2, dy = (el.clientHeight - height) / 2;
+      width = el.clientWidth; height = el.clientHeight;
+      // Keep the same graph point at the viewport center when either side panel changes size.
+      if (dx || dy) setView(v => ({ ...v, x: v.x + dx, y: v.y + dy }));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const el = box.current;
