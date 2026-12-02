@@ -434,7 +434,15 @@ function CoordinatorChat({ project, accounts, sessionId, messages, s, tasks, thi
           if (m.meta?.kind === 'summary') return <div key={m.id} className="chat-summary">Đã tóm tắt{typeof m.meta.tokensBefore === 'number' && typeof m.meta.tokensAfter === 'number' ? ` · ${fmtTokens(m.meta.tokensBefore)} → ${fmtTokens(m.meta.tokensAfter)} tokens` : ''}</div>;
           return (
             <div key={m.id} className={`msg m-${m.author} ${level}`}>
-              <div className="msg-head"><span className="msg-who">{AUTHOR[m.author]}</span>{!!m.meta?.command && <span className="message-command">/{(m.meta.command as { name: string }).name}</span>}<span className="msg-meta num">{clock(m.createdAt)}{m.meta?.account ? ` · ${m.meta.account}` : ''}{m.meta?.model ? ` · ${m.meta.model}` : ''}{m.meta?.tokens ? <> · <Tokens u={m.meta.tokens as TokenUsage} unit /></> : null}</span></div>
+              <div className="msg-head">{m.meta?.account || m.meta?.model || m.meta?.tokens
+                ? <span className="msg-who who-hover" tabIndex={0}>{AUTHOR[m.author]}
+                    <span className="who-pop num" role="tooltip">
+                      {m.meta?.account ? <span>Account: {String(m.meta.account)}</span> : null}
+                      {m.meta?.model ? <span>Model: {String(m.meta.model)}</span> : null}
+                      {m.meta?.tokens ? <span>Tokens: <Tokens u={m.meta.tokens as TokenUsage} unit /></span> : null}
+                    </span>
+                  </span>
+                : <span className="msg-who">{AUTHOR[m.author]}</span>}{!!m.meta?.command && <span className="message-command">/{(m.meta.command as { name: string }).name}</span>}<span className="msg-meta num">{clock(m.createdAt)}</span></div>
               {(() => {
                 const a = m.meta?.activity as ChatActivity | undefined;
                 return a?.steps?.length ? <Steps steps={a.steps} /> : a?.tools.length ? <ToolGroup lines={toolLines(a.tools)} /> : null;

@@ -1121,6 +1121,16 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 2px va
 .ptog summary > span:first-of-type { flex: none; }
 .ptog-meta { margin-left: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ptog .pre { margin-top: 4px; max-height: 480px; }
+.ptog:not([open]) .ptog-meta { display: none; }
+
+/* coordinator name: account, model and tokens show on hover or focus */
+.who-hover { position: relative; cursor: default; outline: none; }
+.who-hover:hover, .who-hover:focus-visible { color: var(--text); }
+.who-pop {
+  position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; display: none; flex-direction: column; gap: 4px; white-space: nowrap;
+  padding: 8px 12px; border-radius: 10px; background: var(--card); border: 1px solid var(--line-strong); color: var(--text); font-size: 12px; font-weight: 400;
+}
+.who-hover:hover .who-pop, .who-hover:focus-visible .who-pop { display: flex; animation: rise var(--menu) var(--ease); }
 .run, .turn { display: flex; flex-direction: column; gap: 16px; }
 .run-end { padding-top: 4px; }
 .run-time .evt-text { display: flex; flex-direction: column; gap: 4px; }

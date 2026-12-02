@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { AgentResultSchema, CoordinatorOutputSchema, type ChatActivity, type ChatMessage, type Request, type ChatSession, type CoordinatorAction, type CoordinatorOutput, type Project, type Task } from '../shared/types.ts';
+import { AgentResultSchema, CoordinatorOutputSchema, type ChatActivity, type ChatMessage, type Request, type ChatSession, type CoordinatorAction, type CoordinatorOutput, type Project, type ProjectSettings, type Task } from '../shared/types.ts';
 import { applyClassification, getAccount, listAccounts, runningByAccount } from './accounts.ts';
 import { adapterFor } from './adapters/index.ts';
 import type { McpServerSpec } from './adapters/types.ts';
@@ -704,6 +704,18 @@ export function setSessionChoice(sessionId: string, patch: { accountId?: string 
   const effort = 'effort' in patch ? patch.effort || role.efforts?.[prov] || ROLE_EFFORT.coordinator
     : keep ? s.coordEffort : p.settings.coordinatorEfforts?.[prov] || role.efforts?.[prov] || ROLE_EFFORT.coordinator;
   setSessionCoordinator(s.id, { accountId: acc.id, model, effort, auto });
+  // The choice is also the project's default, so new chats start from it instead of going back to automatic selection.
+  const settings: Partial<ProjectSettings> = {};
+  if ('accountId' in patch) settings.coordinatorAccountId = auto ? null : acc.id;
+  if ('model' in patch) {
+    const models = { ...p.settings.coordinatorModels }; if (patch.model) models[prov] = patch.model; else delete models[prov];
+    settings.coordinatorModels = models;
+  }
+  if ('effort' in patch) {
+    const efforts = { ...p.settings.coordinatorEfforts }; if (patch.effort) efforts[prov] = patch.effort; else delete efforts[prov];
+    settings.coordinatorEfforts = efforts;
+  }
+  if (Object.keys(settings).length) updateProject(p.id, { settings });
   return mustSession(s.id);
 }
 
