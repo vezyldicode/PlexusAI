@@ -104,6 +104,13 @@ export interface ProjectSettings {
    */
   maxCompactions: number;
   /**
+   * After a code task, Plexus runs the project's checks itself (no tokens) and sends only the failures back into the
+   * agent's conversation, at most this many times (0 = Plexus runs no checks; agents verify alone as before).
+   */
+  verifyRounds: number;
+  /** The checks Plexus runs, separated by `;` or new lines; empty = found from the project (npm typecheck/test scripts, pytest). */
+  checkCommands: string;
+  /**
    * The project's git-ignored files (.env, keys, local config) in agent worktrees. `all`: every one is copied in (not
    * dependencies or build output); `listed`: only those matching ignoredFilesPaths; `none`: agents never see them.
    * What is copied in (and new files an agent declares) goes back to the folder when its work is accepted.
@@ -133,6 +140,8 @@ export const DEFAULT_PROJECT_SETTINGS: ProjectSettings = {
   resumeSessions: true,
   autocompactTokens: 150_000,
   maxCompactions: 2,
+  verifyRounds: 2,
+  checkCommands: '',
   ignoredFiles: 'all',
   ignoredFilesPaths: '',
 };
@@ -141,6 +150,7 @@ export interface Project {
   id: string;
   name: string;
   path: string;
+  archived: boolean;
   /** Set by the project list when `path` is gone (moved, renamed, deleted): the sidebar marks it. */
   folderMissing?: boolean;
   goal: string;
@@ -230,6 +240,8 @@ export interface Task {
   paths: string[];
   /** Skills explicitly required by the user; inherited by child and continued tasks. */
   skills: string[];
+  /** Code the coordinator pointed at (`path` or `path:start-end`): Plexus reads it into the agent's first prompt. */
+  context: string[];
   /** Chat session that created this task (children inherit it); its notices go to that session. */
   originSessionId: string | null;
   /** Requested from the chat outside the project pipeline: runs even when the project is idle/completed, triggers no phase change. */
@@ -349,6 +361,16 @@ export interface ChatStep { kind: 'text' | 'tool'; text: string }
  * replies) its steps in order, the words it wrote between tool calls included.
  */
 export interface ChatActivity { tools: string[]; plan: PlanItem[] | null; steps?: ChatStep[] }
+
+/** Stored with a completion notice so the chat keeps the agent's answer even if the task changes later. */
+export interface TaskReportSnapshot {
+  task: string;
+  title: string;
+  status: AgentResult['status'];
+  summary: string;
+  issues: string[];
+  followUps: string[];
+}
 
 export interface ChatMessage {
   id: number;
@@ -505,9 +527,9 @@ export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('stop') }),
   z.object({ type: z.literal('plan_request'), request: z.string() }),
   z.object({ type: z.literal('resume_request'), request: z.string() }),
-  z.object({ type: z.literal('add_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), role: z.string().default('implementer'), depends_on: z.array(z.string()).default([]), priority: z.number().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('add_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), role: z.string().default('implementer'), depends_on: z.array(z.string()).default([]), priority: z.number().optional(), context: z.array(z.string()).optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
   // `fresh`: start a new agent even when the last single agent could continue (its conversation is small and recent).
-  z.object({ type: z.literal('solo_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), account: z.string().optional(), fresh: z.boolean().optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('solo_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), account: z.string().optional(), fresh: z.boolean().optional(), size: z.enum(['small', 'large']).optional(), context: z.array(z.string()).optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
   z.object({ type: z.literal('set_request_charter'), request: z.string(), ...CharterSchema.shape, force: z.boolean().optional() }),
   z.object({ type: z.literal('close_request'), request: z.string() }),
   z.object({ type: z.literal('verify_request'), request: z.string() }),
@@ -531,7 +553,7 @@ export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   // Remove directives whose text contains `match` (case-insensitive).
   z.object({ type: z.literal('remove_directive'), match: z.string() }),
   // Give more work to the agent that did `task_id`, in its own conversation and worktree (no fresh context).
-  z.object({ type: z.literal('continue_task'), ...requestWorkFields, task_id: z.string(), title: z.string().default(''), instructions: z.string(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('continue_task'), ...requestWorkFields, task_id: z.string(), title: z.string().default(''), instructions: z.string(), context: z.array(z.string()).optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
   // A message for the agent of `task_id`: delivered at the start of its next run (a running task gets it when its turn ends).
   z.object({ type: z.literal('send_message'), task_id: z.string(), text: z.string(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
 ]);

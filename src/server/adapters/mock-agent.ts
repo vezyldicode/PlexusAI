@@ -262,7 +262,8 @@ switch (meta.kind) {
     tool('Bash', { command: `cat ${file}` });
     await sleep(delay);
     plan(todo, 3);
-    git('add', '-A'); git('commit', '-m', `${meta.kind}: ${file} (mock)`);
+    // `leaveUncommitted`: an agent that reports done without committing (Plexus must commit it, or the work is lost).
+    if (!cfg.leaveUncommitted) { git('add', '-A'); git('commit', '-m', `${meta.kind}: ${file} (mock)`); }
     plan(todo, todo.length);
   }
 }

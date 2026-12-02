@@ -3,6 +3,7 @@ import { ArrowLeft, FolderOpen, X } from 'lucide-react';
 import { api } from './api.ts';
 import type { Project } from './types.ts';
 import { Ic } from './ui.tsx';
+import { removeProjectDrafts } from './drafts.ts';
 
 /** The system folder picker, shared by the new and edit project dialogs. */
 function useFolderPicker(onPick: (path: string) => void, onError: (e: string) => void) {
@@ -36,12 +37,68 @@ export function NewProjectDialog({ onClose, onCreated, onError }: { onClose: () 
   const [maxParallel, setMaxParallel] = useState(3);
   const [start, setStart] = useState(true);
   const [pipeline, setPipeline] = useState<'auto' | 'single' | 'team'>('auto');
+  const [archived, setArchived] = useState<{ id: string; name: string } | null>(null);
+  const [replace, setReplace] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [left, setLeft] = useState<string[]>([]);
+  const [createdId, setCreatedId] = useState<string | null>(null);
+  const [removed, setRemoved] = useState(false);
   const { browsing, browse } = useFolderPicker(setPath, onError);
-  const create = () => api<Project>('POST', '/api/projects', { path, name: name || undefined, goal, start, settings: { maxParallel, pipeline } }).then(p => onCreated(p.id)).catch(e => onError(e.message));
+  const create = async (choice?: 'restore' | 'replace') => {
+    setBusy(true); setError('');
+    try {
+      const p = await api<Project & { removedProjectId?: string; drafts?: string[]; left?: { path: string; error: string }[] }>('POST', '/api/projects', {
+        path, name: name || undefined, goal, start, settings: { maxParallel, pipeline },
+        ...(choice && { archiveAction: choice, archivedProjectId: archived?.id }),
+      });
+      if (p.removedProjectId) { removeProjectDrafts(p.removedProjectId, p.drafts ?? []); setRemoved(true); }
+      if (p.left?.length) { setLeft(p.left.map(x => `${x.path}: ${x.error}`)); setCreatedId(p.id); }
+      else onCreated(p.id);
+    } catch (e: any) {
+      if (e.code === 'PROJECT_ARCHIVED') { setArchived(e.project); setReplace(false); }
+      else {
+        setError(e.message);
+        if (e.removedProjectId) { removeProjectDrafts(e.removedProjectId, e.drafts ?? []); setRemoved(true); setCreatedId(e.createdProjectId ?? null); }
+        if (e.left?.length) setLeft(e.left.map((x: { path: string; error: string }) => `${x.path}: ${x.error}`));
+      }
+    } finally { setBusy(false); }
+  };
+  const close = () => {
+    if (busy) return;
+    if (createdId) { onCreated(createdId); return; }
+    if (archived) { setArchived(null); setLeft([]); setError(''); setRemoved(false); return; }
+    onClose();
+  };
+  if (archived) return (
+    <div className="backdrop" onClick={close} onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
+      <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="archived-project-title" onClick={e => e.stopPropagation()} aria-busy={busy}>
+        <div className="dialog-head"><h2 id="archived-project-title">{archived.name} {removed ? 'removed' : 'is archived'}</h2><button className="icon-btn" disabled={busy} onClick={close} title="Close"><Ic i={X} /></button></div>
+        {removed ? <>
+          {createdId && <p className="removal-note">The replacement project was created</p>}
+          {!!left.length && <><p className="removal-note">Some Plexus data could not be deleted</p><ul className="removal-left">{left.map(file => <li key={file} className="mono">{file}</li>)}</ul></>}
+        </> : <>
+          <div className="removal-options" role="radiogroup" aria-label="Archived project action">
+            <label className={`removal-option ${replace ? '' : 'on'}`}>
+              <input type="radio" name="archived-action" checked={!replace} onChange={() => setReplace(false)} disabled={busy} autoFocus aria-describedby="archive-restore-note" />
+              <span><span className="removal-title">Restore</span><span className="removal-desc" id="archive-restore-note">Keep its chats, tasks and settings. Values in the new project form are not applied.</span></span>
+            </label>
+            <label className={`removal-option danger ${replace ? 'on' : ''}`}>
+              <input type="radio" name="archived-action" checked={replace} onChange={() => setReplace(true)} disabled={busy} aria-describedby="archive-replace-note" />
+              <span><span className="removal-title">Create new</span><span className="removal-desc" id="archive-replace-note">Delete all Plexus data for the archived project, then create from this form. Your own files stay.</span></span>
+            </label>
+          </div>
+          {replace && <div className="callout warn" role="note">Unmerged agent work is lost for good. This cannot be undone.</div>}
+        </>}
+        {error && <div className="callout warn" role="alert">{error}</div>}
+        <div className="row end"><button disabled={busy} onClick={close}>{removed ? 'Close' : 'Cancel'}</button>{!removed && <button className={replace ? 'danger' : 'primary'} disabled={busy} onClick={() => void create(replace ? 'replace' : 'restore')}>{busy ? (replace ? 'Creating…' : 'Restoring…') : replace ? 'Create new' : 'Restore'}</button>}</div>
+      </div>
+    </div>
+  );
   return (
-    <div className="backdrop" onClick={onClose}>
-      <div className="dialog" role="dialog" aria-label="New project" onClick={e => e.stopPropagation()}>
-        <div className="dialog-head"><h2>New project</h2><button className="icon-btn" onClick={onClose} title="Close"><Ic i={X} /></button></div>
+    <div className="backdrop" onClick={close} onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
+      <div className="dialog" role="dialog" aria-label="New project" aria-modal="true" aria-busy={busy} onClick={e => e.stopPropagation()}>
+        <div className="dialog-head"><h2>New project</h2><button className="icon-btn" disabled={busy} onClick={close} title="Close"><Ic i={X} /></button></div>
         <FolderField value={path} onChange={setPath} browsing={browsing} onBrowse={browse} note="Absolute path, created if missing" autoFocus />
         <label>Name<span className="field-note">Optional</span><input value={name} onChange={e => setName(e.target.value)} /></label>
         <label>Goal<span className="field-note">Optional when the folder has GOAL.md or docs</span><textarea value={goal} onChange={e => setGoal(e.target.value)} rows={5} placeholder="What should the finished product do" /></label>
@@ -54,7 +111,8 @@ export function NewProjectDialog({ onClose, onCreated, onError }: { onClose: () 
         </label>
         <label>Parallel tasks<input type="number" min={1} max={10} value={maxParallel} onChange={e => setMaxParallel(Number(e.target.value))} /></label>
         <label className="check"><input type="checkbox" checked={start} onChange={e => setStart(e.target.checked)} />Start Plexus right away</label>
-        <div className="row end"><button onClick={onClose}>Cancel</button><button className="primary" disabled={!path} onClick={create}>Create project</button></div>
+        {error && <div className="callout warn" role="alert">{error}</div>}
+        <div className="row end"><button disabled={busy} onClick={close}>Cancel</button><button className="primary" disabled={!path || busy} onClick={() => void create()}>{busy ? 'Creating…' : 'Create project'}</button></div>
       </div>
     </div>
   );

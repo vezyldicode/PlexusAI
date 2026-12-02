@@ -10,6 +10,7 @@ import { startTestDaemon, testHome, type TestDaemon } from './helpers.ts';
 
 const root = testHome('plexus-solo');
 const { orchestrator } = await import('../src/server/orchestrator.ts');
+const { AgentResultSchema } = await import('../src/shared/types.ts');
 
 let d: TestDaemon;
 let acct: any;
@@ -75,5 +76,19 @@ test('chat request on a never-started project: one solo agent does it, the pipel
   assert.equal(s3.tasks[0].adhoc, true);
   assert.equal(s3.project.status, 'idle', 'the project pipeline was not started');
   assert.match(readdirSync(s3.project.path).sort().join('\n'), /hello-world\.txt/);
-  assert.ok((await call('GET', `/api/projects/${p3.id}/messages`)).some((m: any) => m.author === 'agent' && /finished/.test(m.text)));
+  const notices = await call('GET', `/api/projects/${p3.id}/messages`);
+  const notice = notices.find((m: any) => m.author === 'agent' && m.meta?.taskId === s3.tasks[0].id && /finished/.test(m.text));
+  const task = s3.tasks[0];
+  const result = task.result;
+  assert.equal(notice.text, `T${task.seq} "${task.title}" finished (${result.status}): ${result.summary || '(no summary given)'}${result.follow_up_tasks.length ? `\nSuggested follow-ups (not started): ${result.follow_up_tasks.map((f: any) => f.title).join('; ')}` : ''}\nTo give this agent more work in the same context: continue_task T${task.seq}.`);
+  assert.deepEqual(notice.meta.report, { task: `T${task.seq}`, title: task.title, status: result.status, summary: result.summary,
+    issues: result.issues, followUps: result.follow_up_tasks.map((f: any) => f.title) });
+
+  // A team request reports its root task after children finish, using the same snapshot shape.
+  const teamResult = AgentResultSchema.parse({ status: 'partial', summary: 'Needs review', issues: ['Open issue'], follow_up_tasks: [{ title: 'Follow up' }] });
+  const teamRoot = { ...task, kind: 'build', role: 'implementer', status: 'done', result: teamResult };
+  (orchestrator as any).reportRequestDone(s3.project, teamRoot);
+  const teamNotice = (await call('GET', `/api/projects/${p3.id}/messages`)).findLast((m: any) => m.author === 'agent' && m.meta?.report?.summary === 'Needs review');
+  assert.equal(teamNotice.text, `T${task.seq} "${task.title}" finished (partial): Needs review`);
+  assert.deepEqual(teamNotice.meta.report, { task: `T${task.seq}`, title: task.title, status: 'partial', summary: 'Needs review', issues: ['Open issue'], followUps: ['Follow up'] });
 });

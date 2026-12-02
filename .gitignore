@@ -7,3 +7,5 @@ desktop/release/
 desktop/dist/
 docs/
 sdf/
+# benchmark runs (bench/run.ts)
+bench/results/

@@ -291,9 +291,9 @@ test('the coordinator picker of one chat changes only that chat; the target endp
     const t1 = await target(s1);
     assert.deepEqual([t1.accountId, t1.model, t1.effort, t1.stored, t1.auto], ['pk-a', 'mock-big', 'high', true, false]);
 
-    // Project settings and the other chat are untouched.
-    assert.equal(JSON.stringify((await call('GET', `/api/projects/${p.id}`)).settings), settings);
-    assert.deepEqual(await target(s2), before2);
+    // The choice also becomes the project default: the other chat stores nothing of its own but follows that default.
+    const t1b = await target(s2);
+    assert.deepEqual([t1b.accountId, t1b.model, t1b.effort, t1b.stored], ['pk-a', 'mock-big', 'high', false]);
     const raw2 = chat.getSession(s2)!;
     assert.deepEqual([raw2.coordAccountId, raw2.coordModel, raw2.coordEffort], [null, null, null]);
 
@@ -304,7 +304,6 @@ test('the coordinator picker of one chat changes only that chat; the target endp
     await call('PATCH', `/api/chat-sessions/${s1}/coordinator`, { model: null, effort: null });
     const t3 = await target(s1);
     assert.deepEqual([t3.model, t3.effort], [t3.defaultModel, t3.defaultEffort]);
-    assert.equal(JSON.stringify((await call('GET', `/api/projects/${p.id}`)).settings), settings);
 
     // A new chat starts from the project defaults.
     await call('PATCH', `/api/projects/${p.id}`, { settings: { coordinatorAccountId: 'pk-b', coordinatorEfforts: { mock: 'low' } } });

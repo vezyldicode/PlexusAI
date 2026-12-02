@@ -9,7 +9,7 @@ import { bus } from './events.ts';
 import { ensure, paths } from './paths.ts';
 import { writeContextFiles } from './context.ts';
 import { runtime } from './runtime.ts';
-import { buildCheckpointPrompt, buildCoordinatorSystem, buildForkPrompt, buildResumePrompt, buildTaskParts, CONTRACT_FILE, contractText, PROGRESS_FILE, RESULT_FILE, TASK_DIR } from './prompts.ts';
+import { buildCheckpointPrompt, buildCoordinatorSystem, buildChecksFailedPrompt, buildForkPrompt, buildResultPrompt, buildResumePrompt, buildTaskParts, CONTRACT_FILE, contractText, PROGRESS_FILE, RESULT_FILE, TASK_DIR } from './prompts.ts';
 import { getRole } from './roles.ts';
 import { materializeSkills } from './skills.ts';
 import { finishRun, getTask, listRuns, setRunModel, shortId, startRun, updateTask } from './tasks.ts';
@@ -20,9 +20,12 @@ import { postMessage, updateProject, writeHandoff } from './projects.ts';
 import { appConfig } from './config.ts';
 import { addTiming } from './adapters/timing.ts';
 import { forkClaudeConversation } from './adapters/claude-fork.ts';
-import { taskMcp } from './mcp/spec.ts';
+import { agentMcp, taskMcp } from './mcp/spec.ts';
+import { checkCommands, checksLine, runChecks } from './checks.ts';
+import { codePack } from './context-pack.ts';
 import { runFiles, taskAttachmentRefs } from './attachments.ts';
 import { ignoredPolicy, setupWorktree } from './worktree-setup.ts';
+import { assertProjectAvailable } from './project-lifecycle.ts';
 
 /** What Plexus copied and installed into the worktree before the agent started. */
 export const SETUP_LOG = `${TASK_DIR}/setup.log`;
@@ -142,7 +145,10 @@ export async function prepareWorktree(p: Project, t: Task): Promise<string> {
   }
   mkdirSync(join(wt, TASK_DIR), { recursive: true });
   // Ignored files the project needs (.env, keys, local config) and installed dependencies: git does not bring them.
-  await setupWorktree(p.path, wt, join(wt, SETUP_LOG), { ignored: ignoredPolicy(p.settings) });
+  // Kinds that never build or test install only the packages they touch; the others get everything (their checks run
+  // the whole project). The librarian only rewrites the decision log: it needs no dependencies.
+  const installPaths = ['ingest', 'plan', 'checkpoint', 'compact'].includes(t.kind) ? t.paths : [];
+  await setupWorktree(p.path, wt, join(wt, SETUP_LOG), { ignored: ignoredPolicy(p.settings), paths: installPaths, install: t.kind !== 'compact' });
   const brief = `# ${shortId(t)}: ${t.title}\n\n${t.description}\n`;
   writeFileSync(join(wt, TASK_DIR, 'brief.md'), brief);
   if (!existsSync(join(wt, PROGRESS_FILE))) writeFileSync(join(wt, PROGRESS_FILE), '');
@@ -214,6 +220,7 @@ export function normalizeResult(raw: unknown): unknown {
 }
 
 export async function runAttempt(p: Project, task: Task, account: Account): Promise<AttemptOutcome> {
+  assertProjectAvailable(p.id);
   const role = getRole(task.role);
   const adapter = adapterFor(account.provider);
   const ctl = new AbortController();
@@ -255,7 +262,9 @@ ${system ? `${system}\n\n` : ''}${prompt}
 # output
 ${note}`);
       return adapter.run({
-        account, cwd: wt, prompt, system, model, effort: eff.effort, readOnly: false, resumeId, ...runFiles(taskAttachmentRefs(task.id)), autocompact: p.settings.autocompactTokens, mcp: taskMcp(),
+        account, cwd: wt, prompt, system, model, effort: eff.effort, readOnly: false, resumeId, ...runFiles(taskAttachmentRefs(task.id)), autocompact: p.settings.autocompactTokens,
+        // The coordinator's tool list (only the plan callable), so forked and resumed conversations keep their cached prefix.
+        mcp: runtime.port && runtime.token ? agentMcp() : taskMcp(),
         forkSession: opts.fork, systemOnResume: opts.systemOnResume, maxCompactions: opts.budget === false ? 0 : p.settings.maxCompactions,
         timeoutMs: role.maxRuntimeMin * 60_000, idleTimeoutMs: idleTimeoutMin(role.maxRuntimeMin) * 60_000,
         logPath, signal: ctl.signal,
@@ -274,7 +283,12 @@ ${note}`);
       if (!fork) resumeId = undefined;
     }
     const started = Date.now();
-    const cold = () => buildTaskParts(p, task, role, account, progress, skills);
+    // The checks Plexus runs after a code task (the agent leaves the full runs to it), and the code the coordinator
+    // pointed at, read for the agent. A conversation that already has the code (a fork, a retry) does not get it again.
+    const checks = writesCode(task) && p.settings.verifyRounds > 0 ? checkCommands(wt, p.settings.checkCommands) : [];
+    const newInLane = !!task.laneFrom && task.attempts === 0 && !task.error;
+    const pack = (resumed: boolean) => (resumed && !newInLane ? '' : codePack(wt, task.context ?? [], appConfig().contextPackChars));
+    const cold = () => buildTaskParts(p, task, role, account, progress, skills, { checks, pack: pack(false) });
     // Messages for the agent are delivered with this run's prompt, once.
     const delivered = task.inbox.length;
     let out: Awaited<ReturnType<typeof run>>;
@@ -282,9 +296,9 @@ ${note}`);
       const parts = buildTaskParts(p, task, role, account, progress, skills);
       // The coordinator's system prompt, unchanged, keeps the forked conversation's cached prefix valid.
       const coordSystem = buildCoordinatorSystem(p, getRole('coordinator'), !!(runtime.port && runtime.token));
-      out = await run(buildForkPrompt(p, task, role, parts.system), resumeId, `${warn}[plexus] continuing the coordinator's conversation (forked)
+      out = await run(buildForkPrompt(p, task, role, parts.system, { checks }), resumeId, `${warn}[plexus] continuing the coordinator's conversation (forked)
 `, coordSystem, { fork: true, systemOnResume: true });
-    } else if (resumeId) out = await run(buildResumePrompt(p, task, role, progress), resumeId, warn);
+    } else if (resumeId) out = await run(buildResumePrompt(p, task, role, progress, { checks, pack: pack(true) }), resumeId, warn);
     else { const c = cold(); out = await run(c.prompt, undefined, warn, c.system); }
     if (delivered) updateTask(task.id, { inbox: getTask(task.id)!.inbox.slice(delivered) }, true);
     // The CLI no longer knows the conversation (purged, other machine...): start cold, in the same attempt.
@@ -308,10 +322,51 @@ ${note}`);
       out.timing = addTiming(before.timing, out.timing);
       out.sessionId = out.sessionId ?? before.sessionId;
     }
+    // Finished, but the reply carries no readable result: ask for it in one short turn of the same (cached) conversation,
+    // instead of counting the run as interrupted and starting the task again (2.1M W in the audited runs).
+    if (!out.killedReason && out.sessionId && ['ok', 'warning'].includes(out.classification.state) && !readResult(wt, out.finalText)) {
+      const before = out;
+      out = await run(buildResultPrompt(task, role), before.sessionId, `[plexus] the reply has no result: asking for it
+`, undefined, { budget: false });
+      out.usage = addUsage(before.usage, out.usage);
+      out.timing = addTiming(before.timing, out.timing);
+      out.sessionId = out.sessionId ?? before.sessionId;
+    }
+    // Plexus verifies the code itself: the project's checks in the worktree cost no tokens, and only the failures go back
+    // into the agent's (cached) conversation. A worktree state that passed is not checked again.
+    let resultText = out.finalText;
+    let checkIssue = '';
+    if (checks.length && !out.killedReason && out.sessionId) {
+      const rounds = p.settings.verifyRounds;
+      for (let round = 1; ; round++) {
+        const r = readResult(wt, resultText);
+        if (!r || !['done', 'partial'].includes(r.status)) break;
+        await commitLeftovers(task, wt); // the checks verify what will be merged: the commits
+        const v = await runChecks(wt, checks, appConfig().checkTimeoutMin * 60_000);
+        const line = checksLine(v);
+        appendFileSync(logPath, `\n[plexus] checks: ${line}\n`);
+        bus.emitEvent('task.log', p.id, { id: task.id, seq: task.seq, account: account.id, kind: 'status', text: `checks: ${line}` }, false);
+        if (v.ok) break;
+        const failures = v.runs.filter(x => !x.ok);
+        if (round > rounds) { checkIssue = `Plexus's checks still fail after ${rounds} round(s) of fixes: ${failures.map(f => f.command).join(', ')}`; break; }
+        const before = out;
+        out = await run(buildChecksFailedPrompt(task, role, failures, round, rounds), before.sessionId, `[plexus] checks failed: sending the failures back
+`, undefined, { budget: false });
+        out.usage = addUsage(before.usage, out.usage);
+        out.timing = addTiming(before.timing, out.timing);
+        out.sessionId = out.sessionId ?? before.sessionId;
+        if (readResult(wt, out.finalText)) resultText = out.finalText;
+        if (out.killedReason || !['ok', 'warning'].includes(out.classification.state)) break;
+      }
+    }
     if (out.sessionId) updateTask(task.id, { cliSessionId: out.sessionId, cliAccountId: account.id, cliCtxTokens: out.usage?.lastCtx ?? 0, cliUsedAt: now(), cliForkCwd: null }, true);
     else if (task.cliForkCwd) updateTask(task.id, { cliForkCwd: null }, true);
     applyClassification(account.id, out.classification, out.quota);
-    const result = readResult(wt, out.finalText);
+    const result = readResult(wt, out.finalText) ?? readResult(wt, resultText);
+    if (result && checkIssue) {
+      result.issues = [...result.issues, checkIssue];
+      if (result.status === 'done') result.status = 'partial';
+    }
     const c = out.classification;
     const accountProblem = ['limited', 'transient', 'needs_login', 'blocked'].includes(c.state);
 
@@ -326,6 +381,9 @@ ${note}`);
     else if (result.status === 'failed') outcome = { outcome: 'failed', result, classification: c, reason: `failed: ${result.summary}` };
     else outcome = { outcome: 'success', result, classification: c, reason: 'ok' };
 
+    // Only commits are merged: work an agent left uncommitted would be lost although it reported (and Plexus's checks
+    // verified) it. Commit it on the task branch first (seen in the benchmark: a fix "done, not committed" never landed).
+    if (outcome.outcome === 'success') await commitLeftovers(task, wt);
     finishRun(runId, outcome.outcome, { ...c, reason: outcome.reason }, out.exitCode, out.usage, out.timing ? { ...out.timing, waitMs } : null);
     keepNotes(p, task, wt, result);
     if (outcome.outcome !== 'success') await preserveWork(p, task, wt, account, outcome.reason);
@@ -355,6 +413,12 @@ export function resumableSession(p: Project, t: Task, account: Account): string 
   const r = getDb().prepare(`SELECT cli_session_id AS s, cli_ctx_tokens AS ctx, cli_used_at AS at FROM tasks WHERE project_id = ? AND worktree = ? AND cli_account_id = ? AND cli_session_id IS NOT NULL AND id != ?
                              ORDER BY updated_at DESC LIMIT 1`).get(p.id, t.worktree, account.id, t.id) as any;
   return r?.s && resumeWorthIt(r.ctx ?? 0, r.at ?? null) ? r.s : undefined;
+}
+
+/** Commit what a code task's agent left uncommitted (Plexus's own files are excluded from git); false when nothing was left. */
+export async function commitLeftovers(t: Task, wt: string): Promise<boolean> {
+  if (!writesCode(t) || !existsSync(wt)) return false;
+  return commitAll(wt, `${shortId(t)}: ${t.title.slice(0, 60)} (changes the agent left uncommitted)`);
 }
 
 /** progress.md and the result summary of a run, kept in the project memory (the worktree may be removed after merge). */

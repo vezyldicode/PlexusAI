@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { commitUntrack, commitUntrackOnBranch, git, worktreeOf } from './util/git.ts';
 import { childEnv, killTree } from './util/proc.ts';
 
@@ -56,7 +56,8 @@ const allowed = (rel: string, pol: IgnoredPolicy) =>
 
 const skipPath = (rel: string): boolean =>
   PLEXUS_PATHS.some(p => rel === p.slice(0, -1) || rel.startsWith(p)) ||
-  rel.replace(/\/$/, '').split('/').some(s => REGENERATED_DIRS.has(s)) || /\.log$/i.test(rel);
+  // A nested repository's .git (a fixture, a demo) is history, not configuration: hundreds of files no agent needs.
+  rel.replace(/\/$/, '').split('/').some(s => REGENERATED_DIRS.has(s) || s === '.git') || /\.log$/i.test(rel);
 
 const hashOf = (buf: Buffer) => createHash('sha1').update(buf).digest('hex');
 function hashFile(abs: string): string | null {
@@ -232,6 +233,18 @@ const INSTALLERS: Record<string, (dir: string) => string> = {
 };
 
 /** The folders of `wt` that have a tracked lockfile and package.json but no node_modules yet, with their install. */
+/**
+ * With `paths` (the files a task will change), only the root and the packages that contain one of them are installed;
+ * the others are reported as skipped. Without paths every package is installed.
+ */
+export function installsFor<T extends { dir: string }>(wt: string, all: T[], paths: string[] = []): { install: T[]; skipped: T[] } {
+  if (!paths.length) return { install: all, skipped: [] };
+  const norm = paths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, ''));
+  const rel = (d: string) => (d === wt ? '' : d.slice(wt.length + 1).replace(/\\/g, '/'));
+  const needed = (d: T) => { const r = rel(d.dir); return !r || norm.some(p => p === r || p.startsWith(`${r}/`)); };
+  return { install: all.filter(needed), skipped: all.filter(d => !needed(d)) };
+}
+
 export async function pendingInstalls(wt: string): Promise<{ dir: string; command: string }[]> {
   const r = await git(wt, 'ls-files', '-z');
   if (r.code !== 0) return [];
@@ -266,8 +279,11 @@ function runInstall(dir: string, command: string, log: (s: string) => void): Pro
 }
 
 /** Install every pending lockfile's dependencies. A failure is logged, never thrown: the agent can still install. */
-export async function installDependencies(wt: string, log: (s: string) => void): Promise<void> {
-  for (const { dir, command } of await pendingInstalls(wt)) {
+export async function installDependencies(wt: string, log: (s: string) => void, paths: string[] = []): Promise<void> {
+  const where = (dir: string) => (dir === wt ? '.' : dir.slice(wt.length + 1).replace(/\\/g, '/'));
+  const { install, skipped } = installsFor(wt, await pendingInstalls(wt), paths);
+  if (skipped.length) log(`not installed (outside the files this task changes; install there yourself only if you need it): ${skipped.map(s => where(s.dir)).join(', ')}`);
+  for (const { dir, command } of install) {
     const where = dir === wt ? '.' : dir.slice(wt.length + 1).replace(/\\/g, '/');
     const started = Date.now();
     const ok = await runInstall(dir, command, log);
@@ -283,7 +299,7 @@ const listed = (xs: string[]) => xs.length > 30 ? `${xs.slice(0, 30).join(', ')}
  * (it goes on in the background).
  */
 export async function setupWorktree(repo: string, wt: string, logFile: string,
-  opts: { install?: boolean; waitMs?: number; ignored?: IgnoredPolicy } = {}): Promise<boolean> {
+  opts: { install?: boolean; waitMs?: number; ignored?: IgnoredPolicy; paths?: string[] } = {}): Promise<boolean> {
   mkdirSync(dirname(logFile), { recursive: true });
   const log = (s: string) => { try { appendFileSync(logFile, s + '\n'); } catch { /* the log is a courtesy */ } };
   const pol = opts.ignored ?? { mode: 'all', patterns: [] };
@@ -296,7 +312,7 @@ export async function setupWorktree(repo: string, wt: string, logFile: string,
   // One install per worktree at a time (a second call while it runs waits for the same one).
   let inst = installing.get(wt);
   if (!inst) {
-    inst = installDependencies(wt, log).finally(() => installing.delete(wt));
+    inst = installDependencies(wt, log, opts.paths).finally(() => installing.delete(wt));
     installing.set(wt, inst);
   }
   if (!opts.waitMs) { await inst; return true; }
@@ -304,3 +320,11 @@ export async function setupWorktree(repo: string, wt: string, logFile: string,
 }
 
 const installing = new Map<string, Promise<void>>();
+
+/** Includes installs that a coordinator workspace call left running in the background. */
+export function worktreeSetupBusy(root: string): boolean {
+  return [...installing.keys()].some(wt => {
+    const path = relative(root, wt);
+    return !path || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path));
+  });
+}

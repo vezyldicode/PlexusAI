@@ -115,6 +115,10 @@ Request cần từ hai task trở lên có **lead** lập kế hoạch từ char
 
 Chi tiết dữ liệu và action dành cho người phát triển: [docs/readme_for_dev.md](docs/readme_for_dev.md).
 
+## Token
+
+Agent chạy với bộ tool tối giản và chỉ trả kết quả trong câu trả lời cuối. Plexus tự chạy typecheck và test sau mỗi task code, rồi chỉ gửi lại phần lỗi (Settings → Project → Verification). Coordinator đưa cho agent đúng đoạn code cần (`context`) thay vì cả cuộc chat. Gõ `/status` trong Chat để xem trạng thái mà không tốn token. Đo bằng `node src/cli/plexus.ts audit` và benchmark `node bench/run.ts` (xem đầu file đó). Chi tiết: `docs/11-token-and-time-waste-audit.md`.
+
 ## CLI
 
 ```bash
@@ -132,6 +136,7 @@ Các lệnh chính:
 | `plexus tasks <project>` | Xem danh sách task |
 | `plexus chat <project> "..."` | Nhắn cho Coordinator |
 | `plexus watch <project>` | Theo dõi trực tiếp |
+| `plexus audit [--since 2026-12-01]` | Kiểm toán token và thời gian của những gì Plexus đã chạy (không cần daemon) |
 | `plexus pause` · `plexus stop` · `plexus resume` | Điều khiển project |
 
 ## Kiểm thử

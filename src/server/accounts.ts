@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve, isAbsolute } from 'node:path';
 import type { Account, AccountState, Provider, QuotaSnapshot } from '../shared/types.ts';
 import { adapterFor, type Classification } from './adapters/index.ts';
 import { CodexAppServer } from './adapters/codex-appserver.ts';
@@ -77,9 +77,32 @@ export function resetFromQuota(q: QuotaSnapshot | null | undefined, nowIso = now
   return ws.map(w => w!.resetsAt!).sort().at(-1) ?? null;
 }
 
+/** Remove an account completely: its row, every reference that would make Plexus use it again (pins, coordinator
+ *  choices, CLI sessions stored in its home), its cached models, and its home folder when Plexus created it under
+ *  the accounts folder. A home the user pointed elsewhere is left on disk. Task history (account_id) is kept. */
 export function removeAccount(id: string): void {
-  getDb().prepare('DELETE FROM accounts WHERE id = ?').run(id);
+  const a = getAccount(id);
+  if (!a) return;
+  if ((runningByAccount.get(id) ?? 0) > 0) throw new Error(`account ${id} is running a task; stop it first`);
+  const db = getDb();
+  db.exec('BEGIN');
+  try {
+    db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
+    db.prepare('UPDATE tasks SET pinned_account_id = NULL WHERE pinned_account_id = ?').run(id);
+    db.prepare('UPDATE tasks SET cli_session_id = NULL, cli_account_id = NULL WHERE cli_account_id = ?').run(id);
+    db.prepare('UPDATE chat_sessions SET cli_session_id = NULL, cli_account_id = NULL, cli_synced_message_id = 0 WHERE cli_account_id = ?').run(id);
+    db.prepare('UPDATE chat_sessions SET coord_account_id = NULL, coord_auto = 1 WHERE coord_account_id = ?').run(id);
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  forgetModels(id);
+  db.prepare('DELETE FROM settings WHERE key = ?').run(`models:${id}`);
   quotaService.unwatch(id);
+  runningByAccount.delete(id);
+  const home = resolve(a.home), root = resolve(paths.accounts), rel = relative(root, home);
+  if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+    try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+    catch (e: any) { console.warn(`[accounts] could not delete ${home}: ${e?.message ?? e}`); }
+  }
   bus.emitEvent('account.removed', null, { id });
 }
 

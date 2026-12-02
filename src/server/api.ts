@@ -13,9 +13,13 @@ import { createSession, defaultSession, deleteSession, listSessions, markRead, m
 import { applyActions, beginMainEdit, closeSessionWorkspace, commitMainEdit, coordinatorTarget, coordinatorWorkspace, handleChat, mergeCoordinatorWorkspace, resolveProposal, setSessionChoice, statusDigest } from './coordinator.ts';
 import { bus, recentEvents } from './events.ts';
 import { orchestrator } from './orchestrator.ts';
+import { removeProject } from './project-removal.ts';
+import { setProjectArchived } from './project-archive.ts';
+import { createOrRestoreProject } from './project-creation.ts';
+import { assertProjectAvailable } from './project-lifecycle.ts';
 import { appRoot } from './paths.ts';
 import {
-  createProject, deleteProject, folderProblem, getMessage, moveProject, postMessage, getProject, listMessages, listProjects, MEMORY_FILES, mustProject, readAcceptance, readMemory, plexusDir,
+  folderProblem, getMessage, moveProject, postMessage, getProject, listMessages, listProjects, MEMORY_FILES, mustProject, readAcceptance, readMemory, plexusDir,
   updateProject, writeMemory,
 } from './projects.ts';
 import { deleteRole, listRoles, resetRole, saveRole } from './roles.ts';
@@ -106,7 +110,21 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
     if (!check((req.headers['x-plexus-token'] as string | undefined) ?? q)) return reply.code(401).send({ error: 'unauthorized' });
   });
 
-  app.setErrorHandler((err: any, _req, reply) => { reply.code(err?.statusCode ?? 400).send({ error: String(err?.message ?? err) }); });
+  app.setErrorHandler((err: any, _req, reply) => { reply.code(err?.statusCode ?? 400).send({ error: String(err?.message ?? err), ...(err.code?.startsWith('PROJECT_') && { code: err.code, project: err.project, left: err.left, drafts: err.drafts, removedProjectId: err.removedProjectId, createdProjectId: err.createdProjectId }) }); });
+
+  app.addHook('preHandler', async req => {
+    const route = req.routeOptions.url ?? '';
+    const key = (req.params as any)?.id;
+    let projectId: string | undefined;
+    if (route.startsWith('/api/projects/:id')) {
+      if (route === '/api/projects/:id' && (req.method === 'DELETE' || req.method === 'PATCH')) return;
+      projectId = key;
+    } else if (route.startsWith('/api/tasks/:id')) projectId = getTask(key)?.projectId;
+    else if (route.startsWith('/api/chat-sessions/:id')) projectId = mustSession(key).projectId;
+    else if (route.startsWith('/api/requests/:id')) projectId = getRequest(key)?.projectId;
+    else if (route.startsWith('/api/messages/:id')) projectId = getMessage(Number(key))?.projectId;
+    if (projectId) assertProjectAvailable(projectId);
+  });
 
   const id = (req: FastifyRequest) => (req.params as any).id as string;
   const body = (req: FastifyRequest) => (req.body ?? {}) as any;
@@ -164,13 +182,9 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   // ---- projects
   app.post('/api/folder-picker', async () => ({ path: await (hooks.chooseFolder ?? chooseFolder)() }));
   // Both loads read the folder's branch first, so a reload shows the branch that is checked out now.
-  app.get('/api/projects', async () => { for (const p of listProjects()) syncBranch(p.id); return listProjects().map(p => ({ ...p, counts: countByStatus(p.id), folderMissing: !!folderProblem(p) })); });
+  app.get('/api/projects', async () => { for (const p of listProjects()) if (!p.archived) syncBranch(p.id); return listProjects().map(p => p.archived ? p : ({ ...p, counts: countByStatus(p.id), folderMissing: !!folderProblem(p) })); });
   app.post('/api/projects', async req => {
-    const b = body(req);
-    if (!b.path) throw new Error('path is required');
-    const p = createProject({ path: b.path, name: b.name, goal: b.goal, settings: b.settings });
-    if (b.start) await orchestrator.startProject(p.id, b.sessionId);
-    return getProject(p.id);
+    return createOrRestoreProject(body(req));
   });
   app.get('/api/projects/:id', async req => {
     syncBranch(id(req));
@@ -183,6 +197,9 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   });
   app.patch('/api/projects/:id', async req => {
     const b = body(req);
+    if (b.archived !== undefined && typeof b.archived !== 'boolean') throw new Error('archived must be a boolean');
+    if (b.archived !== undefined) return setProjectArchived(id(req), b.archived);
+    assertProjectAvailable(id(req));
     const st = b.settings && typeof b.settings === 'object' ? { ...b.settings } : undefined;
     if (st && 'coordinatorAccountId' in st) {
       const acc = st.coordinatorAccountId ? String(st.coordinatorAccountId) : null;
@@ -199,7 +216,10 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   app.get('/api/config', async () => configView());
   app.patch('/api/config', async req => { updateConfig(body(req)); return configView(); });
   app.patch('/api/config/project-defaults', async req => { updateProjectDefaults(body(req)); return configView(); });
-  app.delete('/api/projects/:id', async req => { orchestrator.stop(id(req)); unwatchBranch(id(req)); deleteProject(id(req)); return { ok: true }; });
+  app.delete('/api/projects/:id', async req => {
+    unwatchBranch(id(req));
+    return removeProject(id(req), (req.query as { allData?: string }).allData === 'true');
+  });
   // Point the project at another folder (Edit project in the sidebar). Same project, same history: only the path changes.
   app.post('/api/projects/:id/folder', async req => {
     const r = moveProject(id(req), String(body(req).path ?? ''));

@@ -92,16 +92,22 @@ export async function addWorktree(repo: string, path: string, opts: { branch?: s
  * linked `node_modules` to the project's own copy would otherwise have that copy emptied when its worktree is deleted:
  * a recursive delete follows a junction on Windows.
  */
-export function unlinkLinks(dir: string, depth = 4): void {
+export function unlinkLinks(dir: string, depth = Infinity): void {
+  try {
+    if (lstatSync(dir).isSymbolicLink()) {
+      try { unlinkSync(dir); } catch { rmdirSync(dir); }
+      return;
+    }
+  } catch (e: any) { if (e.code === 'ENOENT') return; throw e; }
   let entries: Dirent[];
-  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  try { entries = readdirSync(dir, { withFileTypes: true }); }
+  catch (e: any) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return; throw e; }
   for (const e of entries) {
-    if (e.name === '.git') continue;
     const p = join(dir, e.name);
-    let st; try { st = lstatSync(p); } catch { continue; }
+    let st; try { st = lstatSync(p); } catch (e: any) { if (e.code === 'ENOENT') continue; throw e; }
     if (st.isSymbolicLink()) {
-      try { unlinkSync(p); } catch { try { rmdirSync(p); } catch { /* left for git */ } }
-    } else if (st.isDirectory() && depth > 0 && e.name !== 'node_modules') unlinkLinks(p, depth - 1);
+      try { unlinkSync(p); } catch { rmdirSync(p); }
+    } else if (st.isDirectory() && depth > 0) unlinkLinks(p, depth - 1);
   }
 }
 

@@ -1,6 +1,6 @@
 // Unsent chat text, kept per conversation so leaving a chat never loses what was typed.
 type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
-const local = (): Store | null => { try { return localStorage; } catch { return null; } };
+const local = (): Storage | null => { try { return localStorage; } catch { return null; } };
 
 /** `scope` names the conversation: a chat session id, or `task:<id>` for an agent. */
 export const draftKey = (scope: string) => `plexus.draft.${scope}`;
@@ -14,6 +14,21 @@ export function readDraft(scope: string | null, store: Store | null = local()): 
 export function saveDraft(scope: string | null, text: string, store: Store | null = local()): void {
   if (!scope || !store) return;
   try { text.trim() ? store.setItem(draftKey(scope), text) : store.removeItem(draftKey(scope)); } catch { /* storage full or blocked */ }
+}
+
+/** Includes orphan drafts from tasks/chats that were removed before the project. */
+export function removeProjectDrafts(projectId: string, scopes: string[], store: Pick<Storage, 'length' | 'key' | 'removeItem'> | null = local()): void {
+  if (!store) return;
+  try {
+    const keys = new Set([`plexus.chat.${projectId}`, ...scopes.map(draftKey)]);
+    const chat = `plexus.draft.${projectId}-c`, task = `plexus.draft.task:${projectId}-T`;
+    for (let i = 0; i < store.length; i++) {
+      const key = store.key(i);
+      if (key && ((key.startsWith(chat) && /^[0-9a-f]{6}$/.test(key.slice(chat.length)))
+        || (key.startsWith(task) && /^\d+$/.test(key.slice(task.length))))) keys.add(key);
+    }
+    for (const key of keys) store.removeItem(key);
+  } catch { /* storage unavailable */ }
 }
 
 /**

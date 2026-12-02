@@ -106,6 +106,13 @@ export const ENGINE_GROUPS: Record<EngineTab, { lead: string; groups: Group<CK>[
         { key: 'laneNotesChars', label: 'Notes from the previous agent', kind: 'number', unit: 'chars', step: 500, tip: 'Progress notes of the agent whose work a task continues, when it starts fresh' },
         { key: 'handoffFiles', label: 'Hand-off notes copied', kind: 'number', unit: 'files', tip: 'How many of the newest hand-off notes are copied into each task\'s workspace' },
       ] },
+      { title: 'Hand-over and quota', note: 'How work moves from the chat to an agent, and which account a long run starts on', fields: [
+        { key: 'forkCtxMaxK', label: 'Agents continue the chat up to', kind: 'slider', unit: 'k tokens', step: 10, max: 200, tip: 'A new agent continues a copy of the coordinator\'s conversation only while it is at most this large: every later call re-reads it. Larger, it starts fresh with the code the coordinator pointed at' },
+        { key: 'contextPackChars', label: 'Code read for an agent', kind: 'number', unit: 'chars', step: 1000, tip: 'Plexus reads the files and line ranges the coordinator listed into the agent\'s first prompt, up to this many characters' },
+        { key: 'checkTimeoutMin', label: 'Check timeout', kind: 'slider', unit: 'min', max: 60, tip: 'How long one check command (typecheck, tests) may run when Plexus verifies a task' },
+        { key: 'quotaReservePct', label: 'Keep for long runs', kind: 'slider', unit: '%', max: 50, tip: 'Single-agent, architect and planner tasks avoid accounts with less than this much of their 5-hour quota left: a run cut off midway restarts cold elsewhere' },
+        { key: 'quotaWaitResumeMin', label: 'Wait for a quota reset up to', kind: 'slider', unit: 'min', max: 120, step: 5, tip: 'A task stopped by its account\'s quota waits for that account when it resets within this time: its conversation is cached there' },
+      ] },
     ],
   },
   coordinator: {
@@ -175,6 +182,10 @@ const PROJECT_GROUPS: Group<PK>[] = [
     { key: 'maxCompactions', label: 'Stop after compactions', kind: 'slider', min: 0, max: 10, zero: 'No limit', tip: 'When the context of an agent has been compacted this many times in one run, the work is larger than one session: Plexus stops it, has it commit and report what is left. Claude only' },
     { key: 'decisionsCompactAt', label: 'Compact decision log at', kind: 'slider', unit: 'chars', min: 0, max: 30000, step: 500, zero: 'Never', tip: 'When the decision log grows past this, a librarian task rewrites it shorter. 0 never compacts it' },
   ] },
+  { title: 'Verification', fields: [
+    { key: 'verifyRounds', label: 'Plexus checks the work', kind: 'slider', min: 0, max: 5, zero: 'Off', tip: 'After a code task Plexus runs the project\'s checks itself (no tokens) and sends only the failures back to the agent, at most this many times. Agents then leave the full test runs to Plexus' },
+    { key: 'checkCommands', label: 'Check commands', kind: 'text', placeholder: 'npm run typecheck; npm test', tip: 'Separated by ; Empty finds them in the project: the typecheck and test scripts of package.json, or pytest' },
+  ] },
   { title: 'Files outside git', fields: [
     { key: 'ignoredFiles', label: 'Git-ignored files for agents', kind: 'seg', tip: 'Files your .gitignore keeps out of git (.env, keys, local config) are not in an agent worktree unless Plexus copies them. What it copies goes back to this folder when the work is accepted, never into git. Dependencies and build output are never copied', options: [
       { value: 'all', label: 'All', tip: 'Copy every git-ignored file except dependencies, build output, caches and logs' },
@@ -188,7 +199,7 @@ const PROJECT_GROUPS: Group<PK>[] = [
 /** Keys each tab owns, for "reset to default" on the whole tab. */
 export const engineKeys = (tab: EngineTab): CK[] => ENGINE_GROUPS[tab].groups.flatMap(g => g.fields.map(f => f.key));
 const PROJECT_KEYS: (keyof ProjectSettings)[] = ['pipeline', 'maxParallel', 'maxTasks', 'maxAttempts', 'maxEvalRounds', 'reviewPolicy', 'reviewEnabled', 'reviewMinLines',
-  'maxReviewCycles', 'independentReviewWaitMin', 'qaPhase', 'quotaStrategy', 'resumeSessions', 'autocompactTokens', 'maxCompactions', 'decisionsCompactAt', 'ignoredFiles', 'ignoredFilesPaths'];
+  'maxReviewCycles', 'independentReviewWaitMin', 'qaPhase', 'quotaStrategy', 'resumeSessions', 'autocompactTokens', 'maxCompactions', 'decisionsCompactAt', 'verifyRounds', 'checkCommands', 'ignoredFiles', 'ignoredFilesPaths'];
 
 // ---------------------------------------------------------------- controls
 

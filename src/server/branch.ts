@@ -5,6 +5,7 @@ import { readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { bus } from './events.ts';
 import { getProject, listProjects, updateProject } from './projects.ts';
+import { removingProjects } from './project-lifecycle.ts';
 
 /** The git dir of a checkout rooted at `path`: `.git` itself, or the one a `.git` file points to (linked worktree). */
 function gitDir(path: string): string | null {
@@ -29,7 +30,7 @@ export function headBranch(path: string): string | null {
 /** Store the folder's branch on the project when it differs (that emits project.updated, which the UI listens to). */
 export function syncBranch(id: string): void {
   const p = getProject(id);
-  if (!p) return;
+  if (!p || p.archived || removingProjects.has(id)) return;
   const b = headBranch(p.path);
   if (b && b !== p.mainBranch) updateProject(id, { mainBranch: b });
 }
@@ -44,7 +45,7 @@ export function unwatchBranch(id: string): void {
 /** Watch the git dir (not the HEAD file: git replaces HEAD by renaming HEAD.lock over it, which ends a file watch). */
 function watchBranch(id: string): void {
   const p = getProject(id);
-  if (!p) return unwatchBranch(id);
+  if (!p || p.archived || removingProjects.has(id)) return unwatchBranch(id);
   if (watchers.get(id)?.path === p.path) return;
   unwatchBranch(id);
   const dir = gitDir(p.path);

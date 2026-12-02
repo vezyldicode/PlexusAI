@@ -19,7 +19,7 @@ export interface Waiting { since: string; nextReset: string | null; tasks: numbe
 export interface ProjectDetail { project: Project; tasks: Task[]; counts: Record<string, number>; acceptance: AcceptanceItemLike[]; waiting: Waiting | null; usage: ProjectUsage; models?: Record<string, TaskModelInfo> }
 
 export function usePlexus(selectedId: string | null) {
-  const [projects, setProjects] = useState<(Project & { counts: Record<string, number> })[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [requests, setRequests] = useState<Request[]>([]);
@@ -39,7 +39,10 @@ export function usePlexus(selectedId: string | null) {
   const [live, setLive] = useState<Record<string, LiveActivity>>({});
   const [error, setError] = useState<string | null>(null);
   const sel = useRef(selectedId);
-  sel.current = selectedId;
+  const archived = useRef(new Set<string>());
+  const archiveUpdates = useRef(new Map<string, { archived: boolean; version: number }>());
+  const archiveVersion = useRef(0);
+  sel.current = selectedId && !archived.current.has(selectedId) ? selectedId : null;
   const curSession = useRef<string | null>(null);
   curSession.current = sessionId;
   const timers = useRef<Record<string, number>>({});
@@ -51,7 +54,18 @@ export function usePlexus(selectedId: string | null) {
     timers.current[key] = window.setTimeout(fn, ms);
   };
 
-  const loadProjects = useCallback(() => api('GET', '/api/projects').then(setProjects).catch(e => setError(e.message)), []);
+  const loadProjects = useCallback(() => {
+    const version = archiveVersion.current;
+    return api<Project[]>('GET', '/api/projects').then(list => {
+      list = list.map(p => {
+        const update = archiveUpdates.current.get(p.id);
+        return update && update.version > version ? { ...p, archived: update.archived } : p;
+      });
+      archived.current = new Set(list.filter(p => p.archived).map(p => p.id));
+      if (sel.current && archived.current.has(sel.current)) sel.current = null;
+      setProjects(list);
+    }).catch(e => setError(e.message));
+  }, []);
   const loadAccounts = useCallback(() => api('GET', '/api/accounts').then(setAccounts).catch(e => setError(e.message)), []);
   const loadDetail = useCallback(() => {
     const id = sel.current;
@@ -62,12 +76,12 @@ export function usePlexus(selectedId: string | null) {
       d.waiting ??= null;
       d.usage ??= { total: null, tasks: {}, byRole: {}, coordinator: null };
       if (sel.current === id) setDetail(d);
-    }).catch(e => { if (!/no such project/.test(e.message)) setError(e.message); setDetail(null); });
+    }).catch(e => { if (sel.current !== id) return; if (!/no such project/.test(e.message)) setError(e.message); setDetail(null); });
   }, []);
   const loadRequests = useCallback(() => {
     const id = sel.current;
     if (!id) { setRequests([]); return; }
-    projectRequests(id).then(list => { if (sel.current === id) setRequests(list); }).catch(e => setError(e.message));
+    projectRequests(id).then(list => { if (sel.current === id) setRequests(list); }).catch(e => { if (sel.current === id) setError(e.message); });
   }, []);
   const loadMessages = useCallback(() => {
     const id = sel.current;
@@ -77,7 +91,7 @@ export function usePlexus(selectedId: string | null) {
     api<ChatMessage[]>('GET', `/api/projects/${id}/messages?session=${sid}`).then(m => {
       if (m.length) fresh.current.delete(sid);
       if (sel.current === id && curSession.current === sid) setMessages(m);
-    });
+    }).catch(e => { if (sel.current === id) setError(e.message); });
   }, []);
   const loadSessions = useCallback(() => {
     const id = sel.current;
@@ -95,6 +109,7 @@ export function usePlexus(selectedId: string | null) {
   }, []);
   /** Leaving a new chat with nothing sent and no draft deletes it. `unloading`: the page is closing, so the request must outlive it. */
   const discardIfEmpty = useCallback((sid: string | null, unloading = false) => {
+    if ([...archived.current].some(id => sid?.startsWith(id))) return;
     if (!sid || !discardOnLeave(sid, fresh.current)) return;
     fresh.current.delete(sid);
     const path = `/api/chat-sessions/${sid}?ifEmpty=1`;
@@ -126,15 +141,29 @@ export function usePlexus(selectedId: string | null) {
   const [loaded, setLoaded] = useState(false);
   useEffect(() => { void Promise.allSettled([loadProjects(), loadAccounts()]).then(() => setLoaded(true)); }, [loadProjects, loadAccounts]);
   useEffect(() => {
+    if (!loaded) return;
     discardIfEmpty(curSession.current); // the chat left behind in the previous project
     setLogs([]); setLastLine({}); setThinking({}); setSessions([]); setSessionIdState(null); setMessages([]); setRequests([]);
     loadDetail(); loadRequests(); loadSessions();
-    if (selectedId) api<PlexusEvent[]>('GET', `/api/projects/${selectedId}/events?limit=150`).then(setActivity).catch(() => {});
+    const id = sel.current;
+    if (id) api<PlexusEvent[]>('GET', `/api/projects/${id}/events?limit=150`).then(list => { if (sel.current === id) setActivity(list); }).catch(() => {});
     else setActivity([]);
-  }, [selectedId, loadDetail, loadRequests, loadSessions, discardIfEmpty]);
+  }, [loaded, selectedId, loadDetail, loadRequests, loadSessions, discardIfEmpty]);
   useEffect(() => { loadMessages(); }, [sessionId, loadMessages]);
 
   useEffect(() => connectEvents(e => {
+    if (e.type === 'project.updated' && e.projectId) {
+      archiveUpdates.current.set(e.projectId, { archived: !!e.data.archived, version: ++archiveVersion.current });
+      if (e.data.archived) {
+        archived.current.add(e.projectId);
+        if (sel.current === e.projectId) {
+          sel.current = null;
+          setDetail(null); setRequests([]); setMessages([]); setSessions([]); setSessionIdState(null); setThinking({}); setLive({}); setLogs([]); setActivity([]);
+        }
+      } else archived.current.delete(e.projectId);
+      setProjects(list => list.map(p => p.id === e.projectId ? { ...p, ...e.data } : p));
+    }
+    if (e.projectId && archived.current.has(e.projectId)) return;
     if (e.type.startsWith('account.')) debounce('accounts', loadAccounts);
     if (e.type.startsWith('project.')) debounce('projects', loadProjects);
     if (e.projectId && e.projectId !== sel.current) {
@@ -178,7 +207,7 @@ export function usePlexus(selectedId: string | null) {
     if (e.id) setActivity(a => [...a.slice(-300), e]);
     if (e.type.startsWith('request.')) debounce('requests', loadRequests);
     if (e.type.startsWith('task.') || e.type.startsWith('project.') || e.type === 'memory.updated') { debounce('detail', loadDetail); debounce('projects', loadProjects, 800); }
-  }, ok => { setConnected(ok); if (ok) { loadAccounts(); loadProjects(); loadDetail(); loadRequests(); loadSessions(); loadMessages(); } }), [loadAccounts, loadProjects, loadDetail, loadRequests, loadMessages, loadSessions]);
+  }, ok => { setConnected(ok); if (ok) { loadAccounts(); void loadProjects().then(() => { loadDetail(); loadRequests(); loadSessions(); loadMessages(); }); } }), [loadAccounts, loadProjects, loadDetail, loadRequests, loadMessages, loadSessions]);
 
   // Clock tick so "x minutes ago" stays fresh.
   const [, setTick] = useState(0);

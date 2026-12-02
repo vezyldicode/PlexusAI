@@ -55,13 +55,13 @@ export function forgetConfigCache(): void { cached = null; }
 const PROJECT_NUM: { [K in keyof ProjectSettings]?: [number, number] } = {
   maxParallel: [1, 20], maxTasks: [1, 1000], maxEvalRounds: [1, 20], maxReviewCycles: [0, 10], maxAttempts: [1, 20],
   independentReviewWaitMin: [0, 480], decisionsCompactAt: [0, 200_000], reviewMinLines: [0, 100_000], autocompactTokens: [0, 2_000_000],
-  maxCompactions: [0, 20],
+  maxCompactions: [0, 20], verifyRounds: [0, 5],
 };
 const PROJECT_ENUM: { [K in keyof ProjectSettings]?: readonly string[] } = {
   quotaStrategy: ['spread', 'drain', 'priority'], pipeline: ['auto', 'single', 'team'], reviewPolicy: ['auto', 'always', 'never'],
   ignoredFiles: ['all', 'listed', 'none'],
 };
-const PROJECT_STR = new Set<keyof ProjectSettings>(['ignoredFilesPaths']);
+const PROJECT_STR = new Set<keyof ProjectSettings>(['ignoredFilesPaths', 'checkCommands']);
 const PROJECT_BOOL = new Set<keyof ProjectSettings>(['reviewEnabled', 'qaPhase', 'resumeSessions']);
 
 /** Project settings from the API, clamped and typed; unknown keys dropped (coordinator choices pass through). */

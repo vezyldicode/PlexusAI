@@ -6,6 +6,7 @@ import { createTask, findTask, listTasks, shortId, updateTask } from './tasks.ts
 import { baseRef } from './checkout.ts';
 import { git } from './util/git.ts';
 import { readRole } from './roles.ts';
+import { assertProjectAvailable, removingProjects } from './project-lifecycle.ts';
 
 const terminal = (t: Task) => ['done', 'failed', 'cancelled'].includes(t.status);
 export const latestLead = (tasks: Task[], id: string) => tasks.filter(t => t.requestId === id && t.role === 'lead').at(-1);
@@ -15,6 +16,7 @@ export function leadState(id: string): { seen: string[]; held: string | null } |
 }
 
 export function planRequest(projectId: string, id: string, sessionId?: string | null) {
+  assertProjectAvailable(projectId);
   const r = getRequest(id), tasks = listTasks(projectId);
   if (!r || r.projectId !== projectId || r.status !== 'open' || !hasCharter(r)) throw new Error('An open chartered Request is required');
   if (latestLead(tasks, id)) throw new Error('Request already has a lead');
@@ -27,6 +29,8 @@ export function planRequest(projectId: string, id: string, sessionId?: string | 
 }
 
 export function resumeLead(id: string) {
+  const r = getRequest(id);
+  if (r) assertProjectAvailable(r.projectId);
   getDb().prepare('UPDATE request_leads SET held = NULL WHERE request_id = ?').run(id);
 }
 
@@ -146,6 +150,7 @@ function applyLead(p: Project, lead: Task, result: AgentResult) {
 
 /** Reconcile before scheduling: a pending checkpoint gates new writers; concurrent finishes form the next batch. */
 export async function refreshLeads(p: Project) {
+  if (p.archived || removingProjects.has(p.id)) return;
   for (const r of listRequests(p.id).filter(r => r.status === 'open')) {
     const state = leadState(r.id);
     if (!state || state.held != null) continue;

@@ -2,7 +2,7 @@
 // Engine: quota checks, scheduler, context sizes, coordinator chat. Edits that can be changed back save on their own;
 // only things that cannot be undone (remove, delete, reset) ask first. Right-click a tab to reset all of it.
 import { useEffect, useRef, useState } from 'react';
-import { Blocks, Check, ChevronDown, FolderCog, Gauge, GripVertical, Layers, MessagesSquare, Palette, Plus, RotateCcw, Timer, UserCog, Users, Wrench, X } from 'lucide-react';
+import { Archive, Blocks, Check, ChevronDown, FolderCog, Gauge, GripVertical, Layers, MessagesSquare, Palette, Plus, RotateCcw, Timer, UserCog, Users, Wrench, X } from 'lucide-react';
 import { api, clock } from './api.ts';
 import type { Account, ModelCatalog, Project, Provider, Role, Skill } from './types.ts';
 import { ContextMenu, Dot, Ic, Meter, type MenuItem } from './ui.tsx';
@@ -11,13 +11,14 @@ import { accountItems } from './components/Sidebar.tsx';
 import { USER_COLORS, readUserColor, saveUserColor, readTheme, saveTheme } from './appearance.ts';
 import { EngineSettings, ProjectSettingsPanel, TooltipLayer, engineKeys, resetProjectTab, useConfig, type EngineTab } from './engine-settings.tsx';
 
-export type SettingsTab = 'accounts' | 'roles' | 'skills' | 'appearance' | 'project' | EngineTab;
+export type SettingsTab = 'accounts' | 'roles' | 'skills' | 'archived' | 'appearance' | 'project' | EngineTab;
 type TabDef = { id: SettingsTab; label: string; icon: typeof Users; tip: string };
 const SECTIONS: { title: string; tabs: TabDef[] }[] = [
   { title: 'Workspace', tabs: [
     { id: 'accounts', label: 'Accounts', icon: Users, tip: 'Claude and Codex accounts, their quota and how many tasks each runs' },
     { id: 'roles', label: 'Roles', icon: UserCog, tip: 'What each kind of agent does, and the model it runs on' },
     { id: 'skills', label: 'Skills', icon: Blocks, tip: 'Instruction folders copied into the workspace of the roles that use them' },
+    { id: 'archived', label: 'Archived', icon: Archive, tip: 'Projects hidden from the sidebar' },
     { id: 'appearance', label: 'Appearance', icon: Palette, tip: 'Theme and message background, on this device' },
   ] },
   { title: 'Project', tabs: [
@@ -34,9 +35,9 @@ const SECTIONS: { title: string; tabs: TabDef[] }[] = [
 const ALL_TABS = SECTIONS.flatMap(s => s.tabs);
 const ENGINE_TABS: SettingsTab[] = ['quota', 'scheduler', 'context', 'coordinator', 'advanced'];
 
-export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, onError, project, reloadProject, onRunSetup }: {
+export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, projects, reloadProjects, onError, project, reloadProject, onRunSetup }: {
   tab: SettingsTab; onTab: (t: SettingsTab) => void; onClose: () => void; accounts: Account[]; reloadAccounts: () => void; onError: (e: string) => void;
-  project: Project | null; reloadProject: () => void; onRunSetup?: () => void;
+  projects: Project[]; reloadProjects: () => void; project: Project | null; reloadProject: () => void; onRunSetup?: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const store = useConfig(onError);
@@ -58,6 +59,7 @@ export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, 
         void api<Role[]>('GET', '/api/roles').then(rs => Promise.allSettled(rs.map(r => api('POST', `/api/roles/${r.name}/reset`)))).then(() => setEpoch(x => x + 1)).catch(e => onError(e.message));
       })];
       case 'skills': return [item('Skills have no defaults', () => {}, true)];
+      case 'archived': return [item('Archived projects have no defaults', () => {}, true)];
       case 'appearance': return [item('Reset message background to Graphite', () => { saveUserColor('graphite'); setEpoch(x => x + 1); }, readUserColor() === 'graphite')];
       case 'project': return [
         item(project ? `Reset ${project.name} to new-project defaults` : 'Reset the open project', () => resetProjectTab('project', project, store, reloadProject, onError), !project),
@@ -102,6 +104,7 @@ export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, 
             {tab === 'accounts' && <AccountsSettings accounts={accounts} reload={reloadAccounts} onError={onError} />}
             {tab === 'roles' && <RolesSettings onError={onError} />}
             {tab === 'skills' && <SkillsSettings onError={onError} />}
+            {tab === 'archived' && <ArchivedSettings projects={projects} reload={reloadProjects} onError={onError} />}
             {tab === 'appearance' && <AppearanceSettings />}
             {tab === 'project' && <ProjectSettingsPanel project={project} reloadProject={reloadProject} store={store} scope={scope} onScope={setScope} onError={onError} />}
             {ENGINE_TABS.includes(tab) && <EngineSettings tab={tab as EngineTab} title={cur.label} store={store} />}
@@ -118,6 +121,27 @@ export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, 
         {menu && <ContextMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)} items={resetItems(menu.tab)} />}
       </div>
     </div>
+  );
+}
+
+function ArchivedSettings({ projects, reload, onError }: { projects: Project[]; reload: () => void; onError: (e: string) => void }) {
+  const archived = projects.filter(p => p.archived);
+  return (
+    <section>
+      <div className="settings-head"><h2>Archived</h2></div>
+      <div className="table-wrap">
+        <table className="table">
+          <thead><tr><th>Project</th><th /></tr></thead>
+          <tbody>{archived.map(p => (
+            <tr key={p.id}>
+              <td>{p.name}</td>
+              <td className="actions"><button onClick={() => void api('PATCH', `/api/projects/${p.id}`, { archived: false }).then(reload).catch(e => onError(e.message))}>Restore</button></td>
+            </tr>
+          ))}</tbody>
+        </table>
+        {!archived.length && <div className="stream-empty">No archived projects</div>}
+      </div>
+    </section>
   );
 }
 
