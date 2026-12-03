@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { assertProjectAvailable, removingProjects } from './project-lifecycle.ts';
 import { join, relative } from 'node:path';
-import type { Account, AgentResult, Project, Provider, Task, TaskReportSnapshot } from '../shared/types.ts';
+import type { Account, AgentResult, Project, Provider, Task, TaskReportSnapshot, WaitReason } from '../shared/types.ts';
 import { listAccounts, releaseCooldowns } from './accounts.ts';
 import { mustSession, setControlSession, updateSession } from './chat.ts';
 import { getRequest, reopenRequest } from './requests.ts';
@@ -81,6 +81,49 @@ export function waitsForQuotaReset(t: Task, accounts: Account[], at = Date.now()
   const l = laneLimits();
   const idle = t.cliUsedAt ? resetAt - Date.parse(t.cliUsedAt) : 0;
   return t.cliCtxTokens <= l.ctxMax && (idle <= l.idleMaxMs || t.cliCtxTokens <= l.coldCtxMax);
+}
+
+/**
+ * Why `t` does not start now, in the order the scheduler decides: dependencies, the request lead, the project's state, the
+ * project and role parallel limits, files in use by running work, then the accounts (the same choice pickAccount makes).
+ * `active` is the work running now. Null when nothing holds the task back.
+ */
+export function waitReason(p: Project, t: Task, accounts: Account[], all: Task[], active: Task[], at = Date.now()): WaitReason | null {
+  const byId = new Map(all.map(x => [x.id, x]));
+  const open = t.deps.filter(d => byId.get(d)?.status !== 'done');
+  if (open.length) {
+    const label = (d: string) => { const x = byId.get(d); return x ? shortId(x) : d; };
+    const dead = open.filter(d => ['failed', 'cancelled'].includes(byId.get(d)?.status ?? ''));
+    if (dead.length) return { code: 'dep-failed', text: `Blocked: ${dead.map(label).join(', ')} did not finish` };
+    return { code: 'deps', text: `Waiting for ${open.map(label).join(', ')}` };
+  }
+  if (leadHolds(t, all)) return { code: 'lead', text: 'Waiting for the request lead' };
+  if (p.status !== 'running' && !t.adhoc) return { code: 'project', text: `Project is ${p.status}` };
+  if (active.length >= p.settings.maxParallel) return { code: 'project-limit', text: `Project is running ${active.length} of ${p.settings.maxParallel} tasks at once` };
+  const role = getRole(t.role);
+  const sameRole = active.filter(x => x.role === t.role).length;
+  if (role.maxParallel > 0 && sameRole >= role.maxParallel) return { code: 'role-limit', text: `Role ${t.role} is running ${sameRole} of ${role.maxParallel} tasks at once` };
+  if (writesCode(t) && t.paths.length) {
+    const clash = active.find(o => o.paths.length && writesCode(o) && !(o.worktree && o.worktree === t.worktree) && pathsOverlap(o.paths, t.paths));
+    if (clash) return { code: 'paths', text: `Waiting for ${shortId(clash)}, which works on the same files` };
+  }
+  if (pickAccount(p, t, accounts, all)) return null;
+  if (waitsForQuotaReset(t, accounts, at)) {
+    const holder = accounts.find(a => a.id === t.cliAccountId)!;
+    return { code: 'quota-reset', text: `Waiting for ${holder.label || holder.id} to reset`, until: holder.cooldownUntil ?? undefined };
+  }
+  const nowIso = new Date(at).toISOString();
+  const enabled = accounts.filter(a => a.enabled && (!t.requestedProvider || a.provider === t.requestedProvider));
+  const usable = enabled.filter(a => !UNAVAILABLE.has(a.state) && (!a.cooldownUntil || a.cooldownUntil <= nowIso));
+  if (!usable.length) {
+    const until = enabled.map(a => a.cooldownUntil).filter((x): x is string => !!x && x > nowIso).sort()[0];
+    if (t.requestedProvider) return { code: 'provider', text: `No ${PROVIDER_LABEL[t.requestedProvider]} account can run now`, until };
+    if (until) return { code: 'quota', text: 'Accounts are at their limit', until };
+    return { code: 'login', text: accounts.length ? 'No account can run: sign in, unblock or enable one' : 'No account is set up' };
+  }
+  if (!usable.some(a => (a.running ?? 0) < a.maxConcurrency)) return { code: 'busy', text: 'All accounts are busy with other tasks' };
+  if (INDEPENDENT_KINDS.has(t.kind)) return { code: 'independent', text: 'Waiting for an account other than the author' };
+  return { code: 'role-accounts', text: `No free account is allowed for the ${t.role} role` };
 }
 
 export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccounts(), projectTasks?: Task[]): Account | null {
@@ -461,10 +504,10 @@ export class Orchestrator {
         if (!this.processing.get(p.id)) await refreshLeads(p);
         if (p.status === 'running') {
           await this.advance(p.id);
-          this.schedule(mustProject(p.id));
+          { const q = mustProject(p.id); this.explainWaits(q, this.schedule(q)); }
         } else { // idle, completed, paused, stopped: chat requests only
           this.dropDeadRequests(p);
-          this.schedule(p, true);
+          this.explainWaits(p, this.schedule(p, true));
         }
       }
     } catch (e: any) {
@@ -500,14 +543,15 @@ export class Orchestrator {
   }
 
   /** `adhocOnly`: the project pipeline is not running; only chat requests (adhoc tasks and their review / fix / conflict tasks) may start. */
-  private schedule(p: Project, adhocOnly = false) {
-    if (getProject(p.id)?.archived || removingProjects.has(p.id)) return;
+  private schedule(p: Project, adhocOnly = false): string[] {
+    if (getProject(p.id)?.archived || removingProjects.has(p.id)) return [];
     const all = listTasks(p.id);
+    const started: string[] = [];
     if (!this.processing.get(p.id)) refreshRequests(p.id, all);
     const active = all.filter(t => t.status === 'running');
     let slots = p.settings.maxParallel - active.length;
     const runnable = runnableTasks(p.id).filter(t => (!adhocOnly || t.adhoc) && !leadHolds(t, all));
-    if (slots <= 0 || !runnable.length) { if (!runnable.length || active.length) this.setWaiting(p.id, null); return; }
+    if (slots <= 0 || !runnable.length) { if (!runnable.length || active.length) this.setWaiting(p.id, null); return []; }
     let accounts = listAccounts();
     const byRole = new Map<string, number>();
     for (const t of active) byRole.set(t.role, (byRole.get(t.role) ?? 0) + 1);
@@ -572,6 +616,7 @@ export class Orchestrator {
       byRole.set(t.role, (byRole.get(t.role) ?? 0) + 1);
       active.push({ ...t, status: 'running' });
       accounts = accounts.map(x => (x.id === a.id ? { ...x, running: (x.running ?? 0) + 1 } : x));
+      started.push(t.id);
       const pr = this.launch(p, t, a);
       this.inflight.add(pr);
       void pr.finally(() => this.inflight.delete(pr));
@@ -582,6 +627,35 @@ export class Orchestrator {
       const next = accounts.map(x => x.enabled && x.cooldownUntil && x.cooldownUntil > nowIso ? x.cooldownUntil : null).filter((x): x is string => !!x).sort()[0] ?? null;
       this.setWaiting(p.id, { nextReset: next, tasks: noAccount });
     } else if (launched || active.length) this.setWaiting(p.id, null);
+    return started;
+  }
+
+  /** Why each waiting task of a project does not run, from the last scheduling pass (in memory; sent to the UI when it changes). */
+  readonly waitReasons = new Map<string, WaitReason & { projectId: string }>();
+
+  /** Record the reason for every pending or interrupted task that did not start; clear it for the rest. */
+  private explainWaits(p: Project, started: string[]) {
+    if (getProject(p.id)?.archived || removingProjects.has(p.id)) return;
+    const all = listTasks(p.id);
+    const accounts = listAccounts();
+    const active = all.filter(t => t.status === 'running' || started.includes(t.id));
+    const seen = new Set<string>();
+    for (const t of all) {
+      if (!['pending', 'interrupted'].includes(t.status) || started.includes(t.id)) continue;
+      let r: WaitReason | null = null;
+      try { r = waitReason(p, t, accounts, all, active); } catch { /* an explanation never breaks scheduling */ }
+      if (!r) continue;
+      seen.add(t.id);
+      const prev = this.waitReasons.get(t.id);
+      if (prev && prev.code === r.code && prev.text === r.text && prev.until === r.until) continue;
+      this.waitReasons.set(t.id, { ...r, projectId: p.id });
+      bus.emitEvent('task.wait', p.id, { id: t.id, reason: r }, false);
+    }
+    for (const [id, r] of this.waitReasons) {
+      if (r.projectId !== p.id || seen.has(id)) continue;
+      this.waitReasons.delete(id);
+      bus.emitEvent('task.wait', p.id, { id, reason: null }, false);
+    }
   }
 
   /** Issue #5: an account became usable again (quota reset, login, re-enabled): tell waiting projects and schedule now. */

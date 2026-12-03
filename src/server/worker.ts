@@ -165,12 +165,20 @@ export async function prepareWorktree(p: Project, t: Task): Promise<string> {
   // Kinds that never build or test install only the packages they touch; the others get everything (their checks run
   // the whole project). The librarian only rewrites the decision log: it needs no dependencies.
   const installPaths = ['ingest', 'plan', 'checkpoint', 'compact'].includes(t.kind) ? t.paths : [];
+  if (t.kind !== 'compact') bus.emitEvent('task.step', p.id, { id: t.id, text: 'Installing dependencies' }, false);
   await setupWorktree(p.path, wt, join(wt, SETUP_LOG), { ignored: ignoredPolicy(p.settings), paths: installPaths, install: t.kind !== 'compact' });
   const brief = `# ${shortId(t)}: ${t.title}\n\n${t.description}\n`;
   writeFileSync(join(wt, TASK_DIR, 'brief.md'), brief);
   if (!existsSync(join(wt, PROGRESS_FILE))) writeFileSync(join(wt, PROGRESS_FILE), '');
   writeContextFiles(p, wt, t);
   return wt;
+}
+
+/** Tell the UI which step Plexus itself runs for a task (in memory, not stored); cleared when the step ends or fails. */
+async function withStep<T>(projectId: string, id: string, text: string, fn: (set: (text: string) => void) => Promise<T>): Promise<T> {
+  const set = (t: string | null) => bus.emitEvent('task.step', projectId, { id, text: t }, false);
+  set(text);
+  try { return await fn(set); } finally { set(null); }
 }
 
 /** Extract the result: result.json in the worktree, else the last ```json block of the final message. */
@@ -258,7 +266,7 @@ export async function runAttempt(p: Project, task: Task, account: Account): Prom
   let wt = '';
   try {
     if (task.adhoc && p.phase === 'new') p = await prepareRepo(p); // a chat request before the project was ever started
-    wt = await prepareWorktree(p, task);
+    wt = await withStep(p.id, task.id, 'Preparing worktree', () => prepareWorktree(p, task));
     task = getTask(task.id)!;
     const skills = materializeSkills(wt, [...new Set([...role.skills, ...task.skills])], task.skills);
     const progress = readFileSync(join(wt, PROGRESS_FILE), 'utf8');
@@ -361,7 +369,7 @@ ${note}`);
         const r = readResult(wt, resultText);
         if (!r || !['done', 'partial'].includes(r.status)) break;
         await commitLeftovers(task, wt); // the checks verify what will be merged: the commits
-        const v = await runChecks(wt, checks, appConfig().checkTimeoutMin * 60_000, ctl.signal);
+        const v = await withStep(p.id, task.id, 'Running checks', set => runChecks(wt, checks, appConfig().checkTimeoutMin * 60_000, ctl.signal, c => set(`Running checks: ${c}`)));
         if (ctl.signal.aborted) { appendFileSync(logPath, '\n[plexus] checks: stopped\n'); break; }
         const line = checksLine(v);
         appendFileSync(logPath, `\n[plexus] checks: ${line}\n`);

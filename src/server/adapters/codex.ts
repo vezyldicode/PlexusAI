@@ -13,7 +13,7 @@ import { PLAN_TOOL, planEvent, planItems, type StreamEvent } from './plan.ts';
 import { codexUserDefaults } from './codex-config.ts';
 
 
-export function describeCodexEvent(line: string): StreamEvent | null {
+export function describeCodexEvent(line: string, turnCompleted?: () => void): StreamEvent | null {
   let e: any;
   try { e = JSON.parse(line); } catch { return { kind: 'raw', text: line.slice(0, 500) }; }
   if (e.type === 'item.completed' || e.type === 'item.started' || e.type === 'item.updated') {
@@ -35,7 +35,10 @@ export function describeCodexEvent(line: string): StreamEvent | null {
     if (it.type === 'error') return { kind: 'status', text: `error: ${it.message}` };
     return null;
   }
-  if (e.type === 'turn.completed') return { kind: 'status', text: 'turn completed' };
+  if (e.type === 'turn.completed') {
+    turnCompleted?.();
+    return { kind: 'status', text: 'turn completed' };
+  }
   if (e.type === 'turn.failed') return { kind: 'status', text: `turn failed: ${e.error?.message ?? ''}` };
   if (e.type === 'error') return { kind: 'status', text: `error: ${e.message}` };
   return null;
@@ -119,11 +122,17 @@ export const codexAdapter: ProviderAdapter = {
     args.push('-');
     const since = Date.now();
     const timer = createRunTimer('codex', since);
+    let hasAnswer = false;
     const r = await runStreaming({
       cmd, args, cwd: spec.cwd, stdin: withSystem(spec) + attachmentsPrompt(spec), logPath: spec.logPath,
       env: { ...process.env, ...gitIdentityEnv(), ...this.accountEnv(spec.account) },
       timeoutMs: spec.timeoutMs, idleTimeoutMs: spec.idleTimeoutMs, signal: spec.signal,
-      onLine: line => { timer.line(line); const d = describeCodexEvent(line); if (d) spec.onEvent?.(d); },
+      onLine: (line, resultReady) => {
+        timer.line(line);
+        const event = describeCodexEvent(line, hasAnswer ? resultReady : undefined);
+        if (event?.kind === 'text') hasAnswer = typeof event.text === 'string' && !!event.text.trim();
+        if (event) spec.onEvent?.(event);
+      },
     });
     const timing = timer.finish();
     const a = classifyCodexRun({ stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode });

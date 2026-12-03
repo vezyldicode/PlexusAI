@@ -15,7 +15,7 @@ import { PLAN_TOOL, planEvent, planItems, type StreamEvent } from './plan.ts';
  * Everything one line of Claude Code's stream says, in order. An assistant message can hold words and several tool
  * calls: each becomes its own event, so neither the words before a call nor the calls after the first are lost.
  */
-export function describeClaudeEvents(line: string): StreamEvent[] {
+export function describeClaudeEvents(line: string, resultReady?: () => void): StreamEvent[] {
   let e: any;
   try { e = JSON.parse(line); } catch { return [{ kind: 'raw', text: line.slice(0, 500) }]; }
   if (e.type === 'assistant') {
@@ -34,7 +34,10 @@ export function describeClaudeEvents(line: string): StreamEvent[] {
     flush();
     return out;
   }
-  if (e.type === 'result') return [{ kind: 'status', text: `result: ${e.subtype}${e.is_error ? ' (error)' : ''}` }];
+  if (e.type === 'result') {
+    if (e.subtype === 'success' && !e.is_error && !e.parent_tool_use_id && typeof e.result === 'string' && e.result.trim()) resultReady?.();
+    return [{ kind: 'status', text: `result: ${e.subtype}${e.is_error ? ' (error)' : ''}` }];
+  }
   if (e.type === 'rate_limit_event') {
     const w = e.rate_limit_info?.unifiedWindows;
     const pct = (x: any) => (typeof x?.utilization === 'number' ? Math.round(x.utilization * 100) + '%' : '?');
@@ -134,7 +137,7 @@ export const claudeAdapter: ProviderAdapter = {
       cmd, args, cwd: spec.cwd, stdin: spec.prompt + attachmentsPrompt(spec), logPath: spec.logPath,
       env: { ...process.env, ...gitIdentityEnv(), ...LEAN_ENV, ...this.accountEnv(spec.account) },
       timeoutMs: spec.timeoutMs, idleTimeoutMs: spec.idleTimeoutMs, signal: spec.signal,
-      onLine: line => { timer.line(line); for (const d of describeClaudeEvents(line)) spec.onEvent?.(d); },
+      onLine: (line, resultReady) => { timer.line(line); for (const d of describeClaudeEvents(line, resultReady)) spec.onEvent?.(d); },
       stopWhen: () => !!spec.maxCompactions && timer.compactions >= spec.maxCompactions,
     });
     const timing = timer.finish();

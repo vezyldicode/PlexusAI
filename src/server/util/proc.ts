@@ -59,6 +59,8 @@ export function killTree(child: ChildProcess): void {
   else { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } }
 }
 
+const RESULT_EXIT_GRACE_MS = 30_000;
+
 export interface StreamRunOptions {
   cmd: string;
   args: string[];
@@ -69,7 +71,8 @@ export interface StreamRunOptions {
   timeoutMs?: number;
   idleTimeoutMs?: number;
   signal?: AbortSignal;
-  onLine?: (line: string) => void;
+  /** Call resultReady once the CLI has delivered a successful final answer. */
+  onLine?: (line: string, resultReady: () => void) => void;
   /** Checked after every stdout line (and its onLine): returning true stops the run with killedReason `budget`. */
   stopWhen?: () => boolean;
 }
@@ -106,6 +109,23 @@ export function runStreaming(o: StreamRunOptions): Promise<StreamRunResult> {
     const kill = (why: NonNullable<StreamRunResult['killedReason']>) => { if (!killedReason) { killedReason = why; killTree(child); } };
     const wall = o.timeoutMs ? setTimeout(() => kill('timeout'), o.timeoutMs) : null;
     const idle = o.idleTimeoutMs ? setInterval(() => { if (Date.now() - lastActivity > o.idleTimeoutMs!) kill('idle'); }, 5000) : null;
+    let grace: NodeJS.Timeout | undefined;
+    let forcedExit = false;
+    const resultReady = () => {
+      if (grace || killedReason) return;
+      if (wall) clearTimeout(wall);
+      if (idle) clearInterval(idle);
+      grace = setTimeout(() => {
+        if (!killedReason && child.exitCode === null && child.signalCode === null) {
+          forcedExit = true;
+          log?.write(`[plexus] CLI still running ${RESULT_EXIT_GRACE_MS / 1000}s after its final result, forcing process tree to exit\n`);
+          killTree(child);
+        }
+        // A descendant can keep the CLI's pipes open even after the CLI exits.
+        child.stdout!.destroy();
+        child.stderr!.destroy();
+      }, RESULT_EXIT_GRACE_MS);
+    };
     const onAbort = () => kill('aborted');
     o.signal?.addEventListener('abort', onAbort, { once: true });
     if (o.signal?.aborted) onAbort();
@@ -120,7 +140,7 @@ export function runStreaming(o: StreamRunOptions): Promise<StreamRunResult> {
       while ((i = partial.indexOf('\n')) >= 0) {
         const line = partial.slice(0, i).replace(/\r$/, '');
         partial = partial.slice(i + 1);
-        if (line.trim()) try { o.onLine?.(line); } catch { /* listener errors must not kill the run */ }
+        if (line.trim()) try { o.onLine?.(line, resultReady); } catch { /* listener errors must not kill the run */ }
         if (o.stopWhen?.()) kill('budget');
       }
     });
@@ -132,12 +152,13 @@ export function runStreaming(o: StreamRunOptions): Promise<StreamRunResult> {
       log?.write(`[spawn error] ${why}\n`);
     });
     child.on('close', code => {
-      if (partial.trim()) try { o.onLine?.(partial); } catch { /* ignore */ }
+      if (partial.trim()) try { o.onLine?.(partial, resultReady); } catch { /* ignore */ }
+      clearTimeout(grace);
       if (wall) clearTimeout(wall);
       if (idle) clearInterval(idle);
       o.signal?.removeEventListener('abort', onAbort);
       log?.end();
-      resolve({ exitCode: code ?? (killedReason ? 137 : 1), stdout, stderr, killedReason });
+      resolve({ exitCode: forcedExit && !killedReason ? 0 : code ?? (killedReason ? 137 : 1), stdout, stderr, killedReason });
     });
     // The child may exit (or be killed) before reading stdin: ignore EPIPE instead of crashing the daemon.
     child.stdin!.on('error', err => { stderr += `\n[stdin] ${err.message}`; });

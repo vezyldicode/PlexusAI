@@ -275,3 +275,4 @@ if (meta.result_file) {
 }
 say(`Done. Result written to ${meta.result_file}`);
 out({ type: 'result', subtype: 'success', is_error: false, result: 'done', usage: { input_tokens: 10, output_tokens: 5 } });
+if (cfg.lingerAfterResultMs) await sleep(cfg.lingerAfterResultMs);

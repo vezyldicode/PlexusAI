@@ -72,3 +72,29 @@ test('a request task while paused runs to completion; the paused pipeline is not
     await d.shutdown();
   }
 });
+
+test('POST /actions fills schema defaults and fails only the invalid action', { timeout: 60_000 }, async () => {
+  const d = await startTestDaemon();
+  try {
+    const dir = join(root, 'proj-defaults');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'README.md'), '# Defaults\n');
+    const p = await d.call('POST', '/api/projects', { path: dir, goal: 'demo' });
+    const r = await d.call('POST', `/api/projects/${p.id}/actions`, { actions: [
+      { type: 'add_task', title: 'Only a title' },
+      { type: 'add_task' },
+      { type: 'add_task', title: 'Second' },
+    ], by: 'coordinator' });
+    assert.equal(r.applied.length, 3, r.applied.join('\n'));
+    assert.match(r.applied[0], /^added /);
+    assert.match(r.applied[1], /^failed: add_task — /);
+    assert.match(r.applied[2], /^added /);
+    const tasks = listTasks(p.id);
+    const first = tasks.find(t => t.title === 'Only a title')!;
+    assert.deepEqual(first.deps, []);
+    assert.equal(first.role, 'implementer');
+    assert.ok(tasks.find(t => t.title === 'Second'));
+  } finally {
+    await d.shutdown();
+  }
+});

@@ -36,7 +36,7 @@ import { describeCodexEvent } from './adapters/codex.ts';
 import { cleanEfforts, modelCatalog } from './models.ts';
 import { appConfig, configOverrides, projectDefaults, updateConfig, updateProjectDefaults } from './config.ts';
 import { DEFAULT_APP_CONFIG, CONFIG_BOUNDS } from '../shared/config.ts';
-import { DEFAULT_PROJECT_SETTINGS } from '../shared/types.ts';
+import { CoordinatorActionSchema, DEFAULT_PROJECT_SETTINGS } from '../shared/types.ts';
 import { chooseFolder } from './folder-picker.ts';
 import { deleteUpload, messageAttachments, resolveUploads, saveUpload } from './attachments.ts';
 import type { Readable } from 'node:stream';
@@ -191,7 +191,7 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
     const p = mustProject(id(req));
     const tasks = listTasks(p.id);
     return {
-      project: p, tasks, counts: countByStatus(p.id), acceptance: readAcceptance(p), waiting: orchestrator.waiting.get(p.id) ?? null, usage: projectUsage(p.id),
+      project: p, tasks, counts: countByStatus(p.id), acceptance: readAcceptance(p), waiting: orchestrator.waiting.get(p.id) ?? null, waits: Object.fromEntries([...orchestrator.waitReasons].filter(([, r]) => r.projectId === p.id).map(([id, { projectId: _p, ...r }]) => [id, r])), usage: projectUsage(p.id),
       models: Object.fromEntries(tasks.map(t => [t.id, taskModelInfo(p, t)])),
     };
   });
@@ -242,7 +242,18 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   app.post('/api/projects/:id/pause', async req => { orchestrator.pause(id(req), body(req).sessionId); return mustProject(id(req)); });
   app.post('/api/projects/:id/resume', async req => { await orchestrator.resume(id(req), body(req).sessionId); return mustProject(id(req)); });
   app.post('/api/projects/:id/stop', async req => { orchestrator.stop(id(req), body(req).sessionId); return mustProject(id(req)); });
-  app.post('/api/projects/:id/actions', async req => ({ applied: applyActions(id(req), body(req).actions ?? [], body(req).by === 'coordinator' ? 'coordinator' : 'user', body(req).sessionId) }));
+  app.post('/api/projects/:id/actions', async req => {
+    const pid = id(req), by = body(req).by === 'coordinator' ? 'coordinator' : 'user';
+    assertProjectAvailable(pid);
+    const actions: unknown[] = body(req).actions ?? [];
+    // Each action is parsed on its own (this fills the schema's defaults): an invalid one fails alone.
+    return { applied: actions.flatMap(raw => {
+      const r = CoordinatorActionSchema.safeParse(raw);
+      if (r.success) return applyActions(pid, [r.data], by, body(req).sessionId);
+      const issue = r.error.issues[0];
+      return [`failed: ${(raw as any)?.type ?? 'action'} — ${issue.path.join('.') || 'action'}: ${issue.message}`];
+    }) };
+  });
 
   // ---- coordinator tools (the plexus MCP server calls these)
   app.get('/api/projects/:id/status-digest', async req => {

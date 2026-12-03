@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import type { Account } from '../../shared/types.ts';
 import { runStreaming } from '../util/proc.ts';
 import { classifyClaudeRun, claudeQuota } from './claude-limits.ts';
-import { claudeSessionId, describeClaudeEvent } from './claude.ts';
+import { claudeSessionId, describeClaudeEvents } from './claude.ts';
 import { invocationUsage } from '../usage.ts';
 import { withSystem, writeMcpConfig } from './mcp-config.ts';
 import type { ProviderAdapter, RunOutcome, RunSpec } from './types.ts';
@@ -22,7 +22,7 @@ export const mockAdapter: ProviderAdapter = {
       cwd: spec.cwd, stdin: withSystem(spec), logPath: spec.logPath,
       env: { ...process.env, ...this.accountEnv(spec.account) },
       timeoutMs: spec.timeoutMs, idleTimeoutMs: spec.idleTimeoutMs, signal: spec.signal,
-      onLine: line => { timer.line(line); const d = describeClaudeEvent(line); if (d) spec.onEvent?.(d); },
+      onLine: (line, resultReady) => { timer.line(line); for (const d of describeClaudeEvents(line, resultReady)) spec.onEvent?.(d); },
       stopWhen: () => !!spec.maxCompactions && timer.compactions >= spec.maxCompactions,
     });
     const timing = timer.finish();

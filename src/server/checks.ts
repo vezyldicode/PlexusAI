@@ -95,7 +95,7 @@ function runCommand(dir: string, command: string, timeoutMs: number, signal?: Ab
  * Run the commands in `dir` (all of them: a typecheck failure and a test failure are both worth knowing), cached by state.
  * An abort kills the running command and starts no other; that outcome is not ok and not cached.
  */
-export async function runChecks(dir: string, commands: string[], timeoutMs: number, signal?: AbortSignal): Promise<CheckOutcome> {
+export async function runChecks(dir: string, commands: string[], timeoutMs: number, signal?: AbortSignal, onCommand?: (command: string) => void): Promise<CheckOutcome> {
   const key = await worktreeKey(dir);
   const file = join(dir, CHECKS_FILE);
   try {
@@ -105,6 +105,7 @@ export async function runChecks(dir: string, commands: string[], timeoutMs: numb
   const runs: CheckRun[] = [];
   for (const command of commands) {
     if (signal?.aborted) break;
+    onCommand?.(command);
     const r = await runCommand(dir, command, timeoutMs, signal);
     if (signal?.aborted) break;
     runs.push({ command, ok: r.ok, ms: r.ms, summary: r.ok ? '' : failureSummary(r.output) });

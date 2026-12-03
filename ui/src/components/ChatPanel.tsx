@@ -6,6 +6,7 @@ import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project
 import { ContextMenu, Dot, Ic, label, Tokens, UsageBreakdown, fmtTokens } from '../ui.tsx';
 import { ComposerGrip, useDraft, useStored } from '../layout.tsx';
 import { COORDINATOR } from '../network/layout.ts';
+import { activityText, waitText } from '../activity-text.ts';
 import { taskReportOf } from '../task-report.ts';
 import { groupEvents, parsePlan, PlanCard, ToolGroup } from '../activity.tsx';
 import { effortsFor, shownModel, useModels } from '../models.tsx';
@@ -775,6 +776,7 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
   const catalog = useModels();
   const isRunning = task.status === 'running';
   const last = useRef(0);
+  const mountedAt = useRef(Date.now());
 
   useEffect(() => {
     // While the agent streams, refresh at most every 1.5 s; otherwise load once.
@@ -850,7 +852,7 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
         {runs && !runs.length && (
           <>
             <div className="msg m-user"><div className="msg-text">{task.description || task.title}</div></div>
-            <div className="stream-empty">{task.status === 'pending' ? 'Waiting for an account and its dependencies' : 'Not run yet'}</div>
+            {task.status === 'pending' ? <div className="task-now" aria-live="polite"><span className="task-now-text">{waitText(s.waits[task.id])}</span></div> : <div className="stream-empty">Not run yet</div>}
           </>
         )}
         {runs?.map((run, ri) => (
@@ -883,7 +885,13 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
             {run.endedAt && <RunEnd run={run} />}
           </div>
         ))}
-        {isRunning && <div className="typing live" aria-label="Working"><span /><span /><span /></div>}
+        {isRunning && (
+          <div className="task-now" aria-live="polite">
+            <div className="typing live"><span /><span /><span /></div>
+            <span className="task-now-text">{activityText(s.steps[task.id]?.text, s.lastLine[task.id])}</span>
+            <Elapsed since={s.steps[task.id]?.since ?? mountedAt.current} />
+          </div>
+        )}
         <JumpToEnd follow={follow} />
       </div>
 

@@ -590,3 +590,6 @@ export const CoordinatorOutputSchema = z.object({
   proposal: z.object({ summary: z.string(), actions: z.array(CoordinatorActionSchema) }).nullable().optional(),
 });
 export type CoordinatorOutput = z.infer<typeof CoordinatorOutputSchema>;
+
+/** Why a task that is not running yet waits (in memory, from the last scheduling pass). `until` is when it may change (an ISO time). */
+export interface WaitReason { code: string; text: string; until?: string }

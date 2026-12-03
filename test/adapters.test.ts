@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,6 +24,8 @@ const { classifyCodexRun, codexImageArgs } = await import('../src/server/adapter
 const { safeFileName, sniffImage } = await import('../src/server/attachments.ts');
 const { attachmentsPrompt } = await import('../src/server/adapters/types.ts');
 const { classifyClaudeRun } = await import('../src/server/adapters/claude-limits.ts');
+const { mockAdapter } = await import('../src/server/adapters/mock.ts');
+const { runStreaming } = await import('../src/server/util/proc.ts');
 const { ensureRepo } = await import('../src/server/util/git.ts');
 const { pickAccount } = await import('../src/server/orchestrator.ts');
 const { readResult } = await import('../src/server/worker.ts');
@@ -40,6 +42,52 @@ const acct = (id: string, provider: any, extra: any = {}) => ({
 });
 const project = (s: any = {}) => ({ id: 'p', name: 'p', path: '', goal: '', status: 'running', phase: 'build', mainBranch: 'main', settings: { ...DEFAULT_PROJECT_SETTINGS, ...s }, evalRounds: 0, createdAt: '' }) as any;
 const task = (extra: any = {}) => ({ id: 't', projectId: 'p', seq: 1, title: '', description: '', role: 'implementer', kind: 'build', status: 'pending', deps: [], parentId: null, branch: null, worktree: null, priority: 50, attempts: 0, accountId: null, lastAccountId: null, authorAccountId: null, reviewCycles: 0, acceptance: [], result: null, error: null, createdAt: new Date().toISOString(), updatedAt: '', ...extra }) as any;
+
+test('a CLI that lingers after delivering its result finishes successfully at the grace deadline', async t => {
+  const cwd = mkdtempSync(join(process.env.PLEXUS_HOME!, 'linger-'));
+  const logPath = join(cwd, 'run.log');
+  writeFileSync(join(cwd, 'mock.json'), JSON.stringify({ steps: 0, lingerAfterResultMs: 5000 }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const run = await mockAdapter.run({
+    cwd, logPath, account: acct('mock', 'mock', { home: cwd }), prompt: 'kind: qa', readOnly: true,
+    timeoutMs: 20_000, idleTimeoutMs: 0,
+    onEvent(event) {
+      if (event.kind !== 'status' || event.text !== 'result: success') return;
+      t.mock.timers.tick(30_000);
+    },
+  });
+  assert.equal(run.exitCode, 0);
+  assert.equal(run.killedReason, null);
+  assert.equal(run.classification.state, 'ok');
+  assert.equal(run.finalText, 'done');
+  assert.ok(run.sessionId);
+  assert.ok(run.usage);
+  assert.match(readFileSync(logPath, 'utf8'), /\[plexus\] CLI still running 30s after its final result/);
+});
+
+test('a CLI that exits during the grace period keeps its real exit code', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const run = await runStreaming({
+    cmd: process.execPath, args: ['-e', "console.log(JSON.stringify({type:'turn.completed'})); setTimeout(() => process.exit(7), 100)"],
+    cwd: process.env.PLEXUS_HOME!, env: process.env,
+    onLine(line, resultReady) {
+      describeCodexEvent(line, resultReady);
+      t.mock.timers.tick(29_999);
+    },
+  });
+  assert.equal(run.exitCode, 7);
+  assert.equal(run.killedReason, null);
+});
+
+test('only a successful top-level Claude result with a final answer starts the exit grace period', () => {
+  const success = { type: 'result', subtype: 'success', is_error: false, result: 'done' };
+  for (const event of [null, { is_error: true }, { subtype: 'error_during_execution' }, { result: '' },
+    { result: undefined }, { parent_tool_use_id: 'tool-1' }]) {
+    let ready = false;
+    describeClaudeEvents(JSON.stringify({ ...success, ...event }), () => { ready = true; });
+    assert.equal(ready, event === null);
+  }
+});
 
 // ---------------- Phase B: issues #2, #4, #5
 
