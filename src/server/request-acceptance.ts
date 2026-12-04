@@ -4,6 +4,7 @@ import { getDb } from './db.ts';
 import { postMessage } from './projects.ts';
 import { addReview, decideReview, getRequest, hasCharter, listRequests, listReviews, setStage } from './requests.ts';
 import { createTask, getTask, listTasks, setStatus } from './tasks.ts';
+import { carriedChoice } from './roles.ts';
 import { leadState } from './request-lead.ts';
 import { assertProjectAvailable } from './project-lifecycle.ts';
 
@@ -102,7 +103,7 @@ function createFix(r: Request, review: RequestReview, description: string, work:
   createTask(r.projectId, {
     role: 'solo', kind: 'solo', title: `Fix R${r.seq} after acceptance round ${review.round}`, description,
     requestId: r.id, parentId: review.taskId, adhoc: true, priority: 80, laneFrom: lane,
-    originSessionId: lane?.originSessionId, follows: done.map(t => t.id),
+    originSessionId: lane?.originSessionId, choice: lane ? carriedChoice(lane) : undefined, follows: done.map(t => t.id),
   });
   setStage(r.id, 'rework');
 }

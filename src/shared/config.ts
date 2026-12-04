@@ -2,7 +2,24 @@
 // Only values that differ from the defaults are stored (settings table, key `app-config`); a missing key means its default.
 // Units are the ones people think in (seconds, minutes, thousands of tokens), converted where the value is used.
 
-export interface AppConfig {
+/** The two ratings of a task (defaults/model-policy.md), lowest first. */
+export const INTELLIGENCE = ['basic', 'standard', 'advanced'] as const;
+export type Intelligence = (typeof INTELLIGENCE)[number];
+export const THOROUGHNESS = ['quick', 'normal', 'thorough'] as const;
+export type Thoroughness = (typeof THOROUGHNESS)[number];
+
+type MappedProvider = 'claude' | 'codex';
+type ModelKey = `${MappedProvider}Model${Capitalize<Intelligence>}`;
+type EffortKey = `${MappedProvider}Effort${Capitalize<Thoroughness>}`;
+
+const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
+const mapped = (provider: string): provider is MappedProvider => provider === 'claude' || provider === 'codex';
+/** The setting that holds a provider's model for an intelligence level (null: a provider without a mapping). */
+export const modelKey = (provider: string, level: Intelligence): ModelKey | null => (mapped(provider) ? `${provider}Model${cap(level)}` as ModelKey : null);
+/** The setting that holds a provider's effort for a thoroughness level. */
+export const effortKey = (provider: string, level: Thoroughness): EffortKey | null => (mapped(provider) ? `${provider}Effort${cap(level)}` as EffortKey : null);
+
+export interface AppConfig extends Record<ModelKey, string>, Record<EffortKey, string> {
   // ---- quota monitoring
   /** Minutes between free usage checks (`get_usage`) of an idle Claude account. */
   claudePollMin: number;
@@ -156,6 +173,20 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   chatCtxMaxK: 60,
   digestEvents: 10,
   digestDone: 15,
+
+  // What each rating means on a provider (Settings → Models); an empty value leaves it to the CLI's own default.
+  claudeModelBasic: 'haiku',
+  claudeModelStandard: 'sonnet',
+  claudeModelAdvanced: 'opus',
+  claudeEffortQuick: 'low',
+  claudeEffortNormal: 'medium',
+  claudeEffortThorough: 'high',
+  codexModelBasic: 'gpt-6.2-sol',
+  codexModelStandard: 'gpt-6.2-astra',
+  codexModelAdvanced: 'gpt-6.2-astra',
+  codexEffortQuick: 'low',
+  codexEffortNormal: 'medium',
+  codexEffortThorough: 'high',
 
   modelCacheHours: 12,
   probeModel: 'haiku',

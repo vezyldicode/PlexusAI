@@ -1,10 +1,11 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { AgentResultSchema, type Account, type AgentResult, type Project, type Provider, type Role, type Task, type TaskModelInfo } from '../shared/types.ts';
+import { AgentResultSchema, type Account, type AgentResult, type Intelligence, type ModelInfo, type Project, type Provider, type Role, type Task, type TaskModelInfo, type Thoroughness } from '../shared/types.ts';
 import { applyClassification, getAccount, listAccounts, runningByAccount } from './accounts.ts';
 import { adapterFor, type Classification } from './adapters/index.ts';
 import { getDb, now } from './db.ts';
-import { effortForRun } from './models.ts';
+import { cachedModels, knownModels, resolveEffort } from './models.ts';
+import { effortForLevel, modelForLevel, sameModel } from './levels.ts';
 import { bus } from './events.ts';
 import { ensure, paths } from './paths.ts';
 import { writeContextFiles } from './context.ts';
@@ -48,24 +49,40 @@ export function idleTimeoutMin(maxRuntimeMin: number): number {
   return Math.max(lo, Math.min(hi, maxRuntimeMin));
 }
 
-/**
- * Plexus's effort per built-in role when nothing else sets one. Without it every run used the CLI's default (often high
- * on the strongest model), so a planner or a reviewer thought as long as a hard implementation step. Moderate by default;
- * the architect, whose choices every later task builds on, gets more. A model that lacks the effort ignores it (models.ts).
- */
-export const ROLE_EFFORT: Record<string, string> = {
-  coordinator: 'medium', analyst: 'medium', architect: 'high', planner: 'medium', solo: 'medium', implementer: 'medium',
-  reviewer: 'medium', qa: 'low', integrator: 'medium', evaluator: 'medium', librarian: 'low',
-};
+/** The coordinator chat's effort when nothing else sets one. Task agents get theirs from ratings (defaults/roles.json, levels.ts). */
+export const COORDINATOR_EFFORT = 'medium';
 
-/** Model and effort a task runs with on a provider: its own override, the coordinator's (single-agent work), the role's, Plexus's default. */
-export function taskModelChoice(p: Project, t: Task, role: Role, prov: Provider): { model: string | undefined; effort: string | undefined; modelFrom: From; effortFrom: From } {
-  const solo = t.kind === 'solo';
-  const pick = (own: string | undefined, coord: string | undefined, fromRole: string | undefined, plexus?: string): [string | undefined, From] =>
-    own ? [own, 'task'] : solo && coord ? [coord, 'coordinator'] : fromRole ? [fromRole, 'role'] : plexus ? [plexus, 'plexus'] : [undefined, 'default'];
-  const [model, modelFrom] = pick(t.models?.[prov], p.settings.coordinatorModels?.[prov], role.models[prov]);
-  const [effort, effortFrom] = pick(t.efforts?.[prov], p.settings.coordinatorEfforts?.[prov], role.efforts?.[prov], ROLE_EFFORT[role.name]);
-  return { model, effort, modelFrom, effortFrom };
+/**
+ * Model and effort a task runs with on a provider. Each is decided on its own: the task's own override, the role's setting,
+ * the task's rating, the coordinator's setting (single-agent work and its merges), the role's default rating, the CLI's
+ * default. `models`: what the account offers; without it a mapped value is used as it is.
+ */
+export function taskModelChoice(p: Project, t: Task, role: Role, prov: Provider, models: ModelInfo[] | null = null): { model: string | undefined; effort: string | undefined; modelFrom: From; effortFrom: From; notes: string[] } {
+  // Merging single-agent work goes on in that agent's conversation, so it stays on its model.
+  const solo = t.kind === 'solo' || (t.kind === 'integrate' && !!t.parentId && getTask(t.parentId)?.kind === 'solo');
+  const base = solo && t.kind !== 'solo' ? getRole('solo') : role;
+  const first = (...c: [string | null | undefined, From][]): [string | undefined, From] => {
+    const hit = c.find(([v]) => v);
+    return hit ? [hit[0]!, hit[1]] : [undefined, 'default'];
+  };
+  const thorough = first([t.efforts?.[prov], 'task'], [role.efforts?.[prov], 'role'], [t.thoroughness, 'rating'],
+    [solo ? p.settings.coordinatorEfforts?.[prov] : null, 'coordinator'], [base.thoroughness, 'plexus']);
+  const smart = first([t.models?.[prov], 'task'], [role.models[prov], 'role'], [t.intelligence, 'rating'],
+    [solo ? p.settings.coordinatorModels?.[prov] : null, 'coordinator'], [base.intelligence, 'plexus']);
+  const isLevel = (f: From) => f === 'rating' || f === 'plexus';
+  const notes: string[] = [];
+  let [model, modelFrom] = smart, [effort, effortFrom] = thorough;
+  if (isLevel(modelFrom)) {
+    const m = modelForLevel(prov, model as Intelligence, models, isLevel(effortFrom) && effort === 'thorough');
+    model = m.value; notes.push(...m.notes);
+    if (!model) modelFrom = 'default';
+  }
+  if (isLevel(effortFrom)) {
+    const e = effortForLevel(prov, effort as Thoroughness, model, models);
+    effort = e.value; notes.push(...e.notes);
+    if (!effort) effortFrom = 'default';
+  }
+  return { model, effort, modelFrom, effortFrom, notes };
 }
 
 /** What the UI shows for a task's model: the provider it runs (or would run) on, the choice and the last run. */
@@ -74,12 +91,12 @@ export function taskModelInfo(p: Project, t: Task): TaskModelInfo {
   const accounts = listAccounts();
   const acct = accounts.find(a => a.id === (t.accountId ?? t.lastAccountId ?? t.pinnedAccountId ?? t.cliAccountId));
   const usable = new Set(accounts.filter(a => a.enabled).map(a => a.provider));
-  const provider: Provider = acct?.provider ?? role.providers.find(x => usable.has(x)) ?? accounts.find(a => a.enabled)?.provider ?? role.providers[0] ?? 'claude';
-  const c = taskModelChoice(p, t, role, provider);
+  const provider: Provider = (t.status !== 'running' ? t.requestedProvider : null) ?? acct?.provider ?? role.providers.find(x => usable.has(x)) ?? accounts.find(a => a.enabled)?.provider ?? role.providers[0] ?? 'claude';
+  const c = taskModelChoice(p, t, role, provider, acct?.provider === provider ? cachedModels(acct) : null);
   const last = listRuns(t.id).at(-1);
   const reported = last?.usage ? Object.entries(last.usage.byModel).sort((a, b) => (b[1].input + b[1].cacheRead + b[1].output) - (a[1].input + a[1].cacheRead + a[1].output))[0]?.[0] ?? null : null;
   return {
-    provider, model: c.model ?? null, effort: c.effort ?? null, modelFrom: c.modelFrom, effortFrom: c.effortFrom,
+    provider, model: c.model ?? null, effort: c.effort ?? null, modelFrom: c.modelFrom, effortFrom: c.effortFrom, notes: c.notes,
     ran: last ? { model: last.model ?? null, effort: last.effort ?? null, reported, running: !last.endedAt } : null,
     editable: t.status !== 'running',
   };
@@ -148,12 +165,20 @@ export async function prepareWorktree(p: Project, t: Task): Promise<string> {
   // Kinds that never build or test install only the packages they touch; the others get everything (their checks run
   // the whole project). The librarian only rewrites the decision log: it needs no dependencies.
   const installPaths = ['ingest', 'plan', 'checkpoint', 'compact'].includes(t.kind) ? t.paths : [];
+  if (t.kind !== 'compact') bus.emitEvent('task.step', p.id, { id: t.id, text: 'Installing dependencies' }, false);
   await setupWorktree(p.path, wt, join(wt, SETUP_LOG), { ignored: ignoredPolicy(p.settings), paths: installPaths, install: t.kind !== 'compact' });
   const brief = `# ${shortId(t)}: ${t.title}\n\n${t.description}\n`;
   writeFileSync(join(wt, TASK_DIR, 'brief.md'), brief);
   if (!existsSync(join(wt, PROGRESS_FILE))) writeFileSync(join(wt, PROGRESS_FILE), '');
   writeContextFiles(p, wt, t);
   return wt;
+}
+
+/** Tell the UI which step Plexus itself runs for a task (in memory, not stored); cleared when the step ends or fails. */
+async function withStep<T>(projectId: string, id: string, text: string, fn: (set: (text: string) => void) => Promise<T>): Promise<T> {
+  const set = (t: string | null) => bus.emitEvent('task.step', projectId, { id, text: t }, false);
+  set(text);
+  try { return await fn(set); } finally { set(null); }
 }
 
 /** Extract the result: result.json in the worktree, else the last ```json block of the final message. */
@@ -241,19 +266,20 @@ export async function runAttempt(p: Project, task: Task, account: Account): Prom
   let wt = '';
   try {
     if (task.adhoc && p.phase === 'new') p = await prepareRepo(p); // a chat request before the project was ever started
-    wt = await prepareWorktree(p, task);
+    wt = await withStep(p.id, task.id, 'Preparing worktree', () => prepareWorktree(p, task));
     task = getTask(task.id)!;
     const skills = materializeSkills(wt, [...new Set([...role.skills, ...task.skills])], task.skills);
     const progress = readFileSync(join(wt, PROGRESS_FILE), 'utf8');
     rmSync(join(wt, RESULT_FILE), { force: true });
     writeFileSync(join(wt, CONTRACT_FILE), contractText(task));
     const prov = account.provider;
-    // A single-agent task runs on the coordinator's model/effort (a strong model) unless the task overrides it.
-    const choice = taskModelChoice(p, task, role, prov);
+    const models = await knownModels(account);
+    const choice = taskModelChoice(p, task, role, prov, models);
     const model = choice.model;
-    const eff = await effortForRun(account, model, choice.effort);
+    const eff = resolveEffort(models, model, choice.effort);
     setRunModel(runId, model ?? null, eff.effort ?? null);
-    if (eff.warning) bus.emitEvent('task.log', p.id, { id: task.id, seq: task.seq, account: account.id, kind: 'status', text: eff.warning }, false);
+    const warnings = [...choice.notes, ...(eff.warning ? [eff.warning] : [])];
+    for (const text of warnings) bus.emitEvent('task.log', p.id, { id: task.id, seq: task.seq, account: account.id, kind: 'status', text }, false);
 
     const run = (prompt: string, resumeId: string | undefined, note: string, system?: string, opts: { fork?: boolean; budget?: boolean; systemOnResume?: boolean } = {}) => {
       appendFileSync(logPath, `# prompt${resumeId ? ` (resuming ${resumeId})` : ''} (${now()})
@@ -272,9 +298,10 @@ ${note}`);
       });
     };
     writeFileSync(logPath, '');
-    const warn = eff.warning ? `[plexus] ${eff.warning}
-` : '';
-    let resumeId = resumableSession(p, task, account);
+    const warn = warnings.map(x => `[plexus] ${x}
+`).join('');
+    // A conversation is cached per model: on another model it would be re-read whole, so the agent starts fresh with its notes.
+    let resumeId = resumableSession(p, task, account, { id: runId, model, models });
     // The coordinator's conversation (held in the project folder): fork it into this worktree so the agent starts with
     // what the coordinator already read and decided, instead of re-reading the code from scratch.
     let fork = false;
@@ -342,7 +369,8 @@ ${note}`);
         const r = readResult(wt, resultText);
         if (!r || !['done', 'partial'].includes(r.status)) break;
         await commitLeftovers(task, wt); // the checks verify what will be merged: the commits
-        const v = await runChecks(wt, checks, appConfig().checkTimeoutMin * 60_000);
+        const v = await withStep(p.id, task.id, 'Running checks', set => runChecks(wt, checks, appConfig().checkTimeoutMin * 60_000, ctl.signal, c => set(`Running checks: ${c}`)));
+        if (ctl.signal.aborted) { appendFileSync(logPath, '\n[plexus] checks: stopped\n'); break; }
         const line = checksLine(v);
         appendFileSync(logPath, `\n[plexus] checks: ${line}\n`);
         bus.emitEvent('task.log', p.id, { id: task.id, seq: task.seq, account: account.id, kind: 'status', text: `checks: ${line}` }, false);
@@ -371,7 +399,8 @@ ${note}`);
     const accountProblem = ['limited', 'transient', 'needs_login', 'blocked'].includes(c.state);
 
     let outcome: AttemptOutcome;
-    if (out.killedReason === 'aborted') outcome = { outcome: 'interrupted', result: null, classification: c, reason: 'stopped by user' };
+    // The signal too: the agent may have ended before the stop, while Plexus was checking its work.
+    if (out.killedReason === 'aborted' || ctl.signal.aborted) outcome = { outcome: 'interrupted', result: null, classification: c, reason: 'stopped by user' };
     else if (accountProblem && !result) outcome = { outcome: 'interrupted', result: null, classification: c, reason: `account ${account.id} ${c.state}: ${c.evidence.join('; ') || c.reason}` };
     else if (out.killedReason) outcome = { outcome: 'interrupted', result, classification: c, reason: out.killedReason === 'budget' ? 'context budget spent (compacted too often) and no checkpoint was possible' : `killed: ${out.killedReason}` };
     else if (!result) outcome = { outcome: 'interrupted', result: null, classification: c, reason: `no result produced (${c.reason}${out.finalText ? ': ' + out.finalText.slice(0, 300) : ''})` };
@@ -406,13 +435,19 @@ ${note}`);
  * the author's build). Only that account's CLI home has the conversation, and Claude finds it by working directory, so
  * both must match. A conversation that grew too large (or went cold) is not resumed: a fresh start with notes is cheaper.
  */
-export function resumableSession(p: Project, t: Task, account: Account): string | undefined {
+export function resumableSession(p: Project, t: Task, account: Account, run?: { id: number; model: string | undefined; models: ModelInfo[] | null }): string | undefined {
   if (!p.settings.resumeSessions) return undefined;
-  if (t.cliSessionId && t.cliAccountId === account.id) return resumeWorthIt(t.cliCtxTokens, t.cliUsedAt) ? t.cliSessionId : undefined;
+  const fits = (holders: (string | null)[]) => {
+    if (!run) return true;
+    // The model of the last run in that conversation; unknown for a copy of the coordinator's chat (checked when it was made).
+    const last = holders.map(id => (id ? listRuns(id).filter(r => r.id !== run.id && r.accountId === account.id).at(-1) : undefined)).find(Boolean);
+    return !last || sameModel(run.models, last.model, run.model);
+  };
+  if (t.cliSessionId && t.cliAccountId === account.id) return resumeWorthIt(t.cliCtxTokens, t.cliUsedAt) && fits([t.id, t.laneFrom]) ? t.cliSessionId : undefined;
   if (!t.worktree || !writesCode(t)) return undefined;
-  const r = getDb().prepare(`SELECT cli_session_id AS s, cli_ctx_tokens AS ctx, cli_used_at AS at FROM tasks WHERE project_id = ? AND worktree = ? AND cli_account_id = ? AND cli_session_id IS NOT NULL AND id != ?
+  const r = getDb().prepare(`SELECT id, cli_session_id AS s, cli_ctx_tokens AS ctx, cli_used_at AS at FROM tasks WHERE project_id = ? AND worktree = ? AND cli_account_id = ? AND cli_session_id IS NOT NULL AND id != ?
                              ORDER BY updated_at DESC LIMIT 1`).get(p.id, t.worktree, account.id, t.id) as any;
-  return r?.s && resumeWorthIt(r.ctx ?? 0, r.at ?? null) ? r.s : undefined;
+  return r?.s && resumeWorthIt(r.ctx ?? 0, r.at ?? null) && fits([r.id]) ? r.s : undefined;
 }
 
 /** Commit what a code task's agent left uncommitted (Plexus's own files are excluded from git); false when nothing was left. */

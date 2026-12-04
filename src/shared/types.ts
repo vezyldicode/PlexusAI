@@ -1,6 +1,8 @@
 // Types shared by daemon, CLI and UI.
 import { z } from 'zod';
+import { INTELLIGENCE, THOROUGHNESS, type Intelligence, type Thoroughness } from './config.ts';
 
+export type { Intelligence, Thoroughness };
 export type Provider = 'claude' | 'codex' | 'mock';
 
 /** Account availability as decided by the classifier / quota service. */
@@ -236,6 +238,14 @@ export interface Task {
   models: Partial<Record<Provider, string>>;
   /** Effort override per provider for this task only; falls back to the role's efforts. */
   efforts: Partial<Record<Provider, string>>;
+  /** How much understanding the task needs (picks the model, Settings → Models); null = the role's default. */
+  intelligence: Intelligence | null;
+  /** How careful the work must be (picks the effort); null = the role's default. */
+  thoroughness: Thoroughness | null;
+  /** Why it was rated so, in one sentence. */
+  ratingReason: string | null;
+  /** Run only on this provider, because the user asked for it: the task waits rather than run on another one. */
+  requestedProvider: Provider | null;
   /** Files or directories this task expects to change (from the planner); used to keep parallel writers apart. */
   paths: string[];
   /** Skills explicitly required by the user; inherited by child and continued tasks. */
@@ -334,16 +344,18 @@ export interface RunTiming {
 }
 
 /**
- * The model and effort a task runs with on a provider, and where each comes from: the task's own override, the
- * coordinator's settings (single-agent tasks), the role, or the CLI default.
+ * The model and effort a task runs with on a provider, and where each comes from: the task's own override, the role's
+ * setting, the task's rating, the coordinator's settings (single-agent tasks), the role's default rating, or the CLI default.
  */
 export interface TaskModelInfo {
   provider: Provider;
   model: string | null;
   effort: string | null;
-  /** `plexus`: Plexus's default for the role (an explicit, moderate effort); `default`: whatever the CLI uses. */
-  modelFrom: 'task' | 'coordinator' | 'role' | 'plexus' | 'default';
-  effortFrom: 'task' | 'coordinator' | 'role' | 'plexus' | 'default';
+  /** `rating`: the task's own rating; `plexus`: the role's default rating; `default`: whatever the CLI uses. */
+  modelFrom: 'task' | 'role' | 'rating' | 'coordinator' | 'plexus' | 'default';
+  effortFrom: 'task' | 'role' | 'rating' | 'coordinator' | 'plexus' | 'default';
+  /** Where the mapping had to deviate (a model this account does not offer, an effort the model does not support). */
+  notes: string[];
   /** The last run: what it was started with, and the model id the CLI reported (the one that did most of the work). */
   ran: { model: string | null; effort: string | null; reported: string | null; running: boolean } | null;
   /** The choice can still change something: the task is not running (it applies from its next run, or to a continuation). */
@@ -422,6 +434,9 @@ export interface Role {
   models: Partial<Record<Provider, string>>;
   /** Reasoning effort per provider (e.g. { claude: 'high' }); omitted = CLI default. */
   efforts: Partial<Record<Provider, string>>;
+  /** Default ratings of the role's tasks (picks model and effort, Settings → Models); null = the CLI default. */
+  intelligence: Intelligence | null;
+  thoroughness: Thoroughness | null;
   skills: string[];
   writesCode: boolean;
   maxRuntimeMin: number;
@@ -443,6 +458,13 @@ export interface Skill {
 
 // ---------------- Agent result contract ----------------
 
+/** Ratings on a task an agent creates (defaults/model-policy.md). A wrong value never rejects the whole result. */
+const ratingFields = {
+  intelligence: z.enum(INTELLIGENCE).optional().catch(undefined),
+  thoroughness: z.enum(THOROUGHNESS).optional().catch(undefined),
+  rating_reason: z.string().optional().catch(undefined),
+};
+
 export const FollowUpTaskSchema = z.object({
   key: z.string().optional(),
   title: z.string(),
@@ -454,6 +476,7 @@ export const FollowUpTaskSchema = z.object({
   paths: z.array(z.string()).default([]),
   ac_ids: z.array(z.string()).default([]),
   priority: z.number().optional(),
+  ...ratingFields,
 });
 export type FollowUpTask = z.infer<typeof FollowUpTaskSchema>;
 
@@ -489,7 +512,7 @@ export const AgentResultSchema = z.object({
   tasks: z.array(FollowUpTaskSchema).optional(),
   lead: z.object({
     decision: z.enum(['continue', 'adjust', 'escalate']),
-    update_tasks: z.array(z.object({ id: z.string(), description: z.string() })).optional(),
+    update_tasks: z.array(z.object({ id: z.string(), description: z.string().optional(), ...ratingFields })).optional(),
     cancel_tasks: z.array(z.string()).optional(),
     add_tasks: z.array(FollowUpTaskSchema).optional(),
     messages: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
@@ -527,9 +550,9 @@ export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('stop') }),
   z.object({ type: z.literal('plan_request'), request: z.string() }),
   z.object({ type: z.literal('resume_request'), request: z.string() }),
-  z.object({ type: z.literal('add_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), role: z.string().default('implementer'), depends_on: z.array(z.string()).default([]), priority: z.number().optional(), context: z.array(z.string()).optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('add_task'), ...requestWorkFields, ...ratingFields, provider: z.string().optional(), title: z.string(), description: z.string().default(''), role: z.string().default('implementer'), depends_on: z.array(z.string()).default([]), priority: z.number().optional(), context: z.array(z.string()).optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
   // `fresh`: start a new agent even when the last single agent could continue (its conversation is small and recent).
-  z.object({ type: z.literal('solo_task'), ...requestWorkFields, title: z.string(), description: z.string().default(''), account: z.string().optional(), fresh: z.boolean().optional(), size: z.enum(['small', 'large']).optional(), context: z.array(z.string()).optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('solo_task'), ...requestWorkFields, ...ratingFields, provider: z.string().optional(), title: z.string(), description: z.string().default(''), account: z.string().optional(), fresh: z.boolean().optional(), /** Older form of intelligence "standard". */ size: z.enum(['small', 'large']).optional(), context: z.array(z.string()).optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
   z.object({ type: z.literal('set_request_charter'), request: z.string(), ...CharterSchema.shape, force: z.boolean().optional() }),
   z.object({ type: z.literal('close_request'), request: z.string() }),
   z.object({ type: z.literal('verify_request'), request: z.string() }),
@@ -541,7 +564,7 @@ export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('cancel_task'), task_id: z.string() }),
   z.object({ type: z.literal('retry_task'), task_id: z.string() }),
   z.object({ type: z.literal('reprioritize'), task_id: z.string(), priority: z.number() }),
-  z.object({ type: z.literal('update_task'), task_id: z.string(), description: z.string() }),
+  z.object({ type: z.literal('update_task'), task_id: z.string(), description: z.string().optional(), ...ratingFields }),
   z.object({ type: z.literal('record_decision'), title: z.string(), decision: z.string(), rationale: z.string().default('') }),
   // `for`: who must follow it: "coordinator", "agents" (every agent) or role names; omitted = everyone.
   // `paths`: only agents whose task touches these paths (globs) get it. The same text again replaces the earlier line.
@@ -550,10 +573,12 @@ export const CoordinatorActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('replan'), reason: z.string() }),
   // Run a task on one account (another takes over while it cannot run). "auto" clears the pin.
   z.object({ type: z.literal('assign_account'), task_id: z.string(), account: z.string() }),
+  // Run a task only on one provider, because the user asked for it. "auto" lets Plexus choose again.
+  z.object({ type: z.literal('assign_provider'), task_id: z.string(), provider: z.string() }),
   // Remove directives whose text contains `match` (case-insensitive).
   z.object({ type: z.literal('remove_directive'), match: z.string() }),
   // Give more work to the agent that did `task_id`, in its own conversation and worktree (no fresh context).
-  z.object({ type: z.literal('continue_task'), ...requestWorkFields, task_id: z.string(), title: z.string().default(''), instructions: z.string(), context: z.array(z.string()).optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
+  z.object({ type: z.literal('continue_task'), ...requestWorkFields, ...ratingFields, provider: z.string().optional(), task_id: z.string(), title: z.string().default(''), instructions: z.string(), context: z.array(z.string()).optional(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional(), skills: z.array(z.string()).optional() }),
   // A message for the agent of `task_id`: delivered at the start of its next run (a running task gets it when its turn ends).
   z.object({ type: z.literal('send_message'), task_id: z.string(), text: z.string(), images: z.array(z.string()).optional(), attachments: z.array(z.string()).optional() }),
 ]);
@@ -565,3 +590,6 @@ export const CoordinatorOutputSchema = z.object({
   proposal: z.object({ summary: z.string(), actions: z.array(CoordinatorActionSchema) }).nullable().optional(),
 });
 export type CoordinatorOutput = z.infer<typeof CoordinatorOutputSchema>;
+
+/** Why a task that is not running yet waits (in memory, from the last scheduling pass). `until` is when it may change (an ISO time). */
+export interface WaitReason { code: string; text: string; until?: string }

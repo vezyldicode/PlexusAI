@@ -35,6 +35,12 @@ function find(list: ModelCatalogEntry[], model: string | undefined): ModelCatalo
   return list.find(m => m.id.toLowerCase() === w) ?? list.find(m => m.resolved?.toLowerCase() === w);
 }
 
+/** Models to choose from for a provider. */
+export function modelOptions(catalog: ModelCatalog, p: Provider): { id: string; label: string; note?: string }[] {
+  const list = (catalog[p] ?? []).filter(m => !m.hidden);
+  return list.length ? list.map(m => ({ id: m.id, label: m.label || m.id, note: m.description })) : FALLBACK[p].map(id => ({ id, label: id }));
+}
+
 /** Suggestions for a model input of this provider. */
 export function ModelDatalist({ id, provider, catalog }: { id: string; provider: Provider; catalog: ModelCatalog }) {
   const list = (catalog[provider] ?? []).filter(m => !m.hidden);

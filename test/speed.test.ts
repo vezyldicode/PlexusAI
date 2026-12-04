@@ -18,7 +18,7 @@ const { buildForkPrompt, buildCheckpointPrompt, buildResumePrompt, buildTaskPart
 const { taskModelChoice } = await import('../src/server/worker.ts');
 const { getRole, seedRoles } = await import('../src/server/roles.ts');
 const { addAccount, updateAccount } = await import('../src/server/accounts.ts');
-const { createSession, setCliSession } = await import('../src/server/chat.ts');
+const { createSession, setCliSession, setSessionCoordinator } = await import('../src/server/chat.ts');
 const { postMessage } = await import('../src/server/projects.ts');
 const { applyActions } = await import('../src/server/coordinator.ts');
 seedRoles();
@@ -87,7 +87,7 @@ test('every built-in role runs with an explicit effort; role and task settings s
   assert.equal(taskModelChoice(p, t, { ...getRole('reviewer'), efforts: { claude: 'low' } }, 'claude').effortFrom, 'role');
   updateTask(t.id, { efforts: { claude: 'xhigh' } });
   assert.equal(taskModelChoice(p, getTask(t.id)!, getRole('reviewer'), 'claude').effort, 'xhigh');
-  assert.equal(taskModelChoice(p, t, { ...getRole('reviewer'), name: 'custom-role' }, 'claude').effortFrom, 'default', 'custom roles keep the CLI default');
+  assert.equal(taskModelChoice(p, t, { ...getRole('reviewer'), name: 'custom-role', intelligence: null, thoroughness: null }, 'claude').effortFrom, 'default', 'custom roles keep the CLI default');
 });
 
 test('fork, checkpoint and follow-up prompts', () => {
@@ -123,8 +123,13 @@ test("a solo task from the coordinator's Claude chat forks that conversation", (
   const t = getTask(`${p.id}-T1`)!;
   assert.equal(t.cliSessionId, 'sess-coord-1');
   assert.equal(t.cliForkCwd, p.path);
+  // Rated for another model than the chat's: a fresh agent (the copy could not use the cache).
+  setSessionCoordinator(s.id, { accountId: acct.id, model: 'opus', effort: null });
+  const solo = (extra: any) => applyActions(p.id, [{ type: 'solo_task', title: 'Rated', description: 'x', ...extra } as any], 'coordinator', s.id, { ctx: 40_000, at: new Date().toISOString() }).join();
+  assert.doesNotMatch(solo({ intelligence: 'standard' }), /continuing from this conversation/);
+  assert.match(solo({ intelligence: 'advanced', thoroughness: 'thorough' }), /continuing from this conversation/);
   // Too large to continue: a fresh agent instead.
   const big = applyActions(p.id, [{ type: 'solo_task', title: 'Other', description: 'x' } as any], 'coordinator', s.id, { ctx: 500_000, at: new Date().toISOString() });
   assert.doesNotMatch(big.join(), /continuing from this conversation/);
-  assert.equal(getTask(`${p.id}-T2`)!.cliForkCwd, null);
+  assert.equal(getTask(`${p.id}-T4`)!.cliForkCwd, null);
 });

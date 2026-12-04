@@ -10,6 +10,7 @@ import { startTestDaemon, testHome, type TestDaemon } from './helpers.ts';
 const root = testHome('plexus-verify');
 const { orchestrator } = await import('../src/server/orchestrator.ts');
 const { listRuns } = await import('../src/server/tasks.ts');
+const { getDb } = await import('../src/server/db.ts');
 
 let d: TestDaemon;
 let acct: any;
@@ -75,4 +76,52 @@ test('checks that keep failing end in a partial result with the failure named, n
   assert.ok(t.result.issues.some((i: string) => /checks still fail after 1 round\(s\) of fixes: node check\.js/.test(i)), JSON.stringify(t.result.issues));
   const log = readFileSync(listRuns(t.id).at(-1)!.logPath, 'utf8');
   assert.equal((log.match(/# CHECKS FAILED/g) ?? []).length, 1, 'one fix round, then it stops');
+});
+
+// A check that says it started (outside the worktree, with its process id) and then takes a minute.
+async function slowCheck(name: string) {
+  const mark = join(root, `${name}.pid`), second = join(root, `${name}.second`);
+  const dir = project(name, `require('fs').writeFileSync(${JSON.stringify(mark)}, String(process.pid));\nsetTimeout(() => {}, 60_000);\n`);
+  writeFileSync(join(dir, 'second.js'), `require('fs').writeFileSync(${JSON.stringify(second)}, 'x');\n`);
+  const p = await call('POST', '/api/projects', { path: dir, goal: 'Demo', settings: { checkCommands: 'node check.js; node second.js', verifyRounds: 2 } });
+  await call('POST', `/api/projects/${p.id}/actions`, { actions: [{ type: 'add_task', title: `Write ${name}`, description: `FILE: ${name}.txt`, role: 'implementer', depends_on: [] }] });
+  const pid = Number(await d.waitFor(() => existsSync(mark) && readFileSync(mark, 'utf8'), 30_000, 'the slow check to start'));
+  const t = (await call('GET', `/api/projects/${p.id}`)).tasks.find((x: any) => x.kind === 'build');
+  return { p, pid, t, second };
+}
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+/** The run ended as stopped, nothing more was started, and the account has no run left. */
+async function stoppedInChecks(s: Awaited<ReturnType<typeof slowCheck>>) {
+  await d.waitFor(() => listRuns(s.t.id).at(-1)!.endedAt, 10_000, 'the run to end');
+  await orchestrator.idle();
+  const runs = listRuns(s.t.id);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].outcome, 'interrupted');
+  assert.equal((runs[0].classification as any).reason, 'stopped by user');
+  const a = (await call('GET', '/api/accounts')).find((x: any) => x.id === 'mock-1');
+  assert.equal(a.running, 0, 'the account slot is free');
+  await d.waitFor(() => !alive(s.pid), 5_000, "the check's process to end");
+  assert.ok(!existsSync(s.second), 'no further check is started');
+  assert.ok(!existsSync(join(s.t.worktree, '.plexus-task', 'checks.json')), 'the outcome is not cached');
+  const log = readFileSync(runs[0].logPath, 'utf8');
+  assert.match(log, /\[plexus\] checks: stopped/);
+  assert.doesNotMatch(log, /# CHECKS FAILED/);
+}
+
+test('cancelling a task during its checks ends them and the run, and frees the account', { timeout: 60_000 }, async () => {
+  const s = await slowCheck('cancelme');
+  await call('POST', `/api/tasks/${s.t.id}/cancel`);
+  await stoppedInChecks(s);
+  assert.equal((await call('GET', `/api/projects/${s.p.id}`)).tasks.find((x: any) => x.id === s.t.id).status, 'cancelled');
+});
+
+test('stopping the project during the checks keeps the task and its work for a resume', { timeout: 60_000 }, async () => {
+  const s = await slowCheck('stopme');
+  getDb().prepare('UPDATE tasks SET adhoc = 0 WHERE id = ?').run(s.t.id); // pipeline work: a chat request is scheduled again at once
+  await call('POST', `/api/projects/${s.p.id}/stop`, {});
+  await stoppedInChecks(s);
+  const t = (await call('GET', `/api/projects/${s.p.id}`)).tasks.find((x: any) => x.id === s.t.id);
+  assert.equal(t.status, 'interrupted');
+  assert.equal(t.attempts, 0, 'a stop is not a failed attempt');
+  assert.ok(existsSync(join(s.t.worktree, 'stopme.txt')));
 });

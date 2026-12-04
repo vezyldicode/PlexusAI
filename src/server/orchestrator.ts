@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { assertProjectAvailable, removingProjects } from './project-lifecycle.ts';
 import { join, relative } from 'node:path';
-import type { Account, AgentResult, Project, Task, TaskReportSnapshot } from '../shared/types.ts';
+import type { Account, AgentResult, Project, Provider, Task, TaskReportSnapshot, WaitReason } from '../shared/types.ts';
 import { listAccounts, releaseCooldowns } from './accounts.ts';
 import { mustSession, setControlSession, updateSession } from './chat.ts';
 import { getRequest, reopenRequest } from './requests.ts';
@@ -13,8 +13,9 @@ import {
   appendIssues, appendMemory, folderProblem, getProject, mustFolder, listProjects, mustProject, parseDecisions, postMessage, readAcceptance, readMemory, recordDecision, replaceDecisions,
   setProjectStatus, plexusDir, updateProject, writeAcceptance, writeMemory,
 } from './projects.ts';
-import { getRole } from './roles.ts';
-import { ACTIVE, createTask, getTask, listTasks, pathsOverlap, runnableTasks, setStatus, shortId, updateTask, USER_FOLLOW_UP } from './tasks.ts';
+import { carriedChoice, getRole } from './roles.ts';
+import { cleanRating } from './levels.ts';
+import { ACTIVE, createTask, getTask, inheritedChoice, listTasks, pathsOverlap, runnableTasks, setStatus, shortId, updateTask, USER_FOLLOW_UP, type TaskChoice } from './tasks.ts';
 import { changedLines, deleteBranchIfMerged, git, hasCommitsAhead, pruneTaskBranches, removeWorktree } from './util/git.ts';
 import { baseRef, commitsSince, conflictNotice, FOLDER_SYNC_BRANCH, mergeIntoBase, onFolderConflict, prepareProjectRepo, type MergeOutcome, type SyncResult } from './checkout.ts';
 import { CONTEXT_DIR } from './context.ts';
@@ -26,6 +27,7 @@ import { attachmentNote, copyTaskAttachments, validateTaskAttachments } from './
 import { createPlannedTasks, finishLead, leadHolds, refreshLeads, resumeLead } from './request-lead.ts';
 
 const UNAVAILABLE = new Set(['limited', 'transient', 'needs_login', 'blocked', 'disabled']);
+const PROVIDER_LABEL: Record<Provider, string> = { claude: 'Claude', codex: 'Codex', mock: 'Mock' };
 const INDEPENDENT_KINDS = new Set(['review', 'evaluate']);
 /** Evaluation gaps up to this many go to one single-agent task instead of one task (and hand-off) each (Settings → Scheduler). */
 const bundleGapsMax = () => appConfig().gapBundleMax;
@@ -71,6 +73,7 @@ const LARGE_KINDS = new Set(['solo', 'architect', 'plan']);
 export function waitsForQuotaReset(t: Task, accounts: Account[], at = Date.now()): boolean {
   if (t.status !== 'interrupted' || !t.cliSessionId || !t.cliAccountId) return false;
   const holder = accounts.find(a => a.id === t.cliAccountId);
+  if (t.requestedProvider && holder?.provider !== t.requestedProvider) return false;
   if (!holder?.enabled || holder.state !== 'limited' || !holder.cooldownUntil) return false;
   const resetAt = Date.parse(holder.cooldownUntil);
   if (!(resetAt > at) || resetAt - at > appConfig().quotaWaitResumeMin * 60_000) return false;
@@ -80,16 +83,61 @@ export function waitsForQuotaReset(t: Task, accounts: Account[], at = Date.now()
   return t.cliCtxTokens <= l.ctxMax && (idle <= l.idleMaxMs || t.cliCtxTokens <= l.coldCtxMax);
 }
 
+/**
+ * Why `t` does not start now, in the order the scheduler decides: dependencies, the request lead, the project's state, the
+ * project and role parallel limits, files in use by running work, then the accounts (the same choice pickAccount makes).
+ * `active` is the work running now. Null when nothing holds the task back.
+ */
+export function waitReason(p: Project, t: Task, accounts: Account[], all: Task[], active: Task[], at = Date.now()): WaitReason | null {
+  const byId = new Map(all.map(x => [x.id, x]));
+  const open = t.deps.filter(d => byId.get(d)?.status !== 'done');
+  if (open.length) {
+    const label = (d: string) => { const x = byId.get(d); return x ? shortId(x) : d; };
+    const dead = open.filter(d => ['failed', 'cancelled'].includes(byId.get(d)?.status ?? ''));
+    if (dead.length) return { code: 'dep-failed', text: `Blocked: ${dead.map(label).join(', ')} did not finish` };
+    return { code: 'deps', text: `Waiting for ${open.map(label).join(', ')}` };
+  }
+  if (leadHolds(t, all)) return { code: 'lead', text: 'Waiting for the request lead' };
+  if (p.status !== 'running' && !t.adhoc) return { code: 'project', text: `Project is ${p.status}` };
+  if (active.length >= p.settings.maxParallel) return { code: 'project-limit', text: `Project is running ${active.length} of ${p.settings.maxParallel} tasks at once` };
+  const role = getRole(t.role);
+  const sameRole = active.filter(x => x.role === t.role).length;
+  if (role.maxParallel > 0 && sameRole >= role.maxParallel) return { code: 'role-limit', text: `Role ${t.role} is running ${sameRole} of ${role.maxParallel} tasks at once` };
+  if (writesCode(t) && t.paths.length) {
+    const clash = active.find(o => o.paths.length && writesCode(o) && !(o.worktree && o.worktree === t.worktree) && pathsOverlap(o.paths, t.paths));
+    if (clash) return { code: 'paths', text: `Waiting for ${shortId(clash)}, which works on the same files` };
+  }
+  if (pickAccount(p, t, accounts, all)) return null;
+  if (waitsForQuotaReset(t, accounts, at)) {
+    const holder = accounts.find(a => a.id === t.cliAccountId)!;
+    return { code: 'quota-reset', text: `Waiting for ${holder.label || holder.id} to reset`, until: holder.cooldownUntil ?? undefined };
+  }
+  const nowIso = new Date(at).toISOString();
+  const enabled = accounts.filter(a => a.enabled && (!t.requestedProvider || a.provider === t.requestedProvider));
+  const usable = enabled.filter(a => !UNAVAILABLE.has(a.state) && (!a.cooldownUntil || a.cooldownUntil <= nowIso));
+  if (!usable.length) {
+    const until = enabled.map(a => a.cooldownUntil).filter((x): x is string => !!x && x > nowIso).sort()[0];
+    if (t.requestedProvider) return { code: 'provider', text: `No ${PROVIDER_LABEL[t.requestedProvider]} account can run now`, until };
+    if (until) return { code: 'quota', text: 'Accounts are at their limit', until };
+    return { code: 'login', text: accounts.length ? 'No account can run: sign in, unblock or enable one' : 'No account is set up' };
+  }
+  if (!usable.some(a => (a.running ?? 0) < a.maxConcurrency)) return { code: 'busy', text: 'All accounts are busy with other tasks' };
+  if (INDEPENDENT_KINDS.has(t.kind)) return { code: 'independent', text: 'Waiting for an account other than the author' };
+  return { code: 'role-accounts', text: `No free account is allowed for the ${t.role} role` };
+}
+
 export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccounts(), projectTasks?: Task[]): Account | null {
   const role = getRole(t.role);
   const nowIso = now();
   if (waitsForQuotaReset(t, accounts)) return null;
   let cands = accounts.filter(a => a.enabled && !UNAVAILABLE.has(a.state) && (a.running ?? 0) < a.maxConcurrency
     && (!a.cooldownUntil || a.cooldownUntil <= nowIso));
+  // A provider the user asked for is binding: it goes before the pin and the role's own providers, and nothing replaces it.
+  if (t.requestedProvider) cands = cands.filter(a => a.provider === t.requestedProvider);
   // A pinned task runs on its account whenever that one can run; otherwise any other account takes over (below).
   if (t.pinnedAccountId) { const pin = cands.find(a => a.id === t.pinnedAccountId); if (pin) return pin; }
   // role.providers is a preference order; unless the role says onlyListed, any account can take any role when needed.
-  if (role.onlyListed && role.providers.length) cands = cands.filter(a => role.providers.includes(a.provider));
+  if (!t.requestedProvider && role.onlyListed && role.providers.length) cands = cands.filter(a => role.providers.includes(a.provider));
   const author = t.authorAccountId ? accounts.find(a => a.id === t.authorAccountId) : null;
   const authors = new Set([t.authorAccountId]);
   if (t.kind === 'evaluate' && t.requestId) {
@@ -101,7 +149,7 @@ export function pickAccount(p: Project, t: Task, accounts: Account[] = listAccou
     if (others.length) cands = others;
     else {
       // Another usable account exists but is busy/cooling down: wait for it a while before reviewing one's own work.
-      const otherExists = accounts.some(a => !authors.has(a.id) && a.enabled && !['needs_login', 'blocked', 'disabled'].includes(a.state));
+      const otherExists = accounts.some(a => !authors.has(a.id) && a.enabled && (!t.requestedProvider || a.provider === t.requestedProvider) && !['needs_login', 'blocked', 'disabled'].includes(a.state));
       const ageMin = (Date.now() - Date.parse(t.createdAt)) / 60_000;
       if (otherExists && ageMin < p.settings.independentReviewWaitMin) return null;
     }
@@ -140,6 +188,7 @@ export class Orchestrator {
   private lastNoAccountNotice = new Map<string, number>();
   private pinNotified = new Set<string>();
   private resetNotified = new Set<string>();
+  private providerNotified = new Set<string>();
   /** Outcomes being post-processed per project; phase transitions wait for them (avoids double finish). */
   private processing = new Map<string, number>();
 
@@ -315,7 +364,7 @@ export class Orchestrator {
    * More work for the agent that did `id`: a new task that continues its CLI conversation in the same worktree path
    * (a lane), so the agent does not re-read the project. Code-writing kinds continue as single-agent work.
    */
-  continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[], follows?: string[]): Task {
+  continueTask(id: string, instructions: string, title = '', sessionId?: string | null, fromUser = false, attachments?: string[], follows?: string[], choice: TaskChoice = {}): Task {
     const prev = getTask(id);
     if (!prev) throw new Error('no such task');
     assertProjectAvailable(prev.projectId);
@@ -329,6 +378,7 @@ export class Orchestrator {
     if (prev.requestId && getRequest(prev.requestId)?.status === 'closed') reopenRequest(prev.requestId);
     if (ACTIVE.includes(prev.status) && prev.status !== 'blocked') {
       // Still running or queued: the instructions go to its inbox instead.
+      if (Object.keys(choice).length) updateTask(prev.id, choice);
       const copied = copyTaskAttachments(sessionId, attachments, prev.id);
       return this.sendMessage(prev.id, [instructions, attachmentNote(copied)].filter(Boolean).join('\n'));
     }
@@ -340,10 +390,10 @@ export class Orchestrator {
       title: title || `${fromUser ? USER_FOLLOW_UP : 'Continue '}${shortId(prev)}: ${instructions.split('\n')[0].slice(0, 60)}`, description: instructions,
       role: 'solo', kind: 'solo', priority: 80, adhoc: true, originSessionId: sessionId ?? prev.originSessionId, laneFrom: prev,
       paths: prev.paths, pinnedAccountId: prev.pinnedAccountId, requestId, follows: follows ?? [prev.id],
+      // The model, effort, ratings and provider chosen for that agent carry over to its continuation.
+      choice: { ...carriedChoice(prev), ...choice },
     });
     copyTaskAttachments(sessionId, attachments, t.id);
-    // The model and effort chosen for that agent carry over to its continuation.
-    if (Object.keys(prev.models).length || Object.keys(prev.efforts).length) updateTask(t.id, { models: prev.models, efforts: prev.efforts }, true);
     void this.tick();
     return t;
   }
@@ -454,10 +504,10 @@ export class Orchestrator {
         if (!this.processing.get(p.id)) await refreshLeads(p);
         if (p.status === 'running') {
           await this.advance(p.id);
-          this.schedule(mustProject(p.id));
+          { const q = mustProject(p.id); this.explainWaits(q, this.schedule(q)); }
         } else { // idle, completed, paused, stopped: chat requests only
           this.dropDeadRequests(p);
-          this.schedule(p, true);
+          this.explainWaits(p, this.schedule(p, true));
         }
       }
     } catch (e: any) {
@@ -493,14 +543,15 @@ export class Orchestrator {
   }
 
   /** `adhocOnly`: the project pipeline is not running; only chat requests (adhoc tasks and their review / fix / conflict tasks) may start. */
-  private schedule(p: Project, adhocOnly = false) {
-    if (getProject(p.id)?.archived || removingProjects.has(p.id)) return;
+  private schedule(p: Project, adhocOnly = false): string[] {
+    if (getProject(p.id)?.archived || removingProjects.has(p.id)) return [];
     const all = listTasks(p.id);
+    const started: string[] = [];
     if (!this.processing.get(p.id)) refreshRequests(p.id, all);
     const active = all.filter(t => t.status === 'running');
     let slots = p.settings.maxParallel - active.length;
     const runnable = runnableTasks(p.id).filter(t => (!adhocOnly || t.adhoc) && !leadHolds(t, all));
-    if (slots <= 0 || !runnable.length) { if (!runnable.length || active.length) this.setWaiting(p.id, null); return; }
+    if (slots <= 0 || !runnable.length) { if (!runnable.length || active.length) this.setWaiting(p.id, null); return []; }
     let accounts = listAccounts();
     const byRole = new Map<string, number>();
     for (const t of active) byRole.set(t.role, (byRole.get(t.role) ?? 0) + 1);
@@ -529,6 +580,20 @@ export class Orchestrator {
         }
         continue;
       }
+      if (a) this.providerNotified.delete(t.id);
+      else if (t.requestedProvider) {
+        const nowIso = now();
+        const own = accounts.filter(x => x.enabled && x.provider === t.requestedProvider);
+        if (!own.some(x => !UNAVAILABLE.has(x.state) && (!x.cooldownUntil || x.cooldownUntil <= nowIso))) {
+          noAccount++;
+          if (!this.providerNotified.has(t.id)) {
+            this.providerNotified.add(t.id);
+            const next = own.map(x => x.cooldownUntil).filter((x): x is string => !!x && x > nowIso).sort()[0];
+            postMessage(p.id, 'system', `${shortId(t)} waits for a ${PROVIDER_LABEL[t.requestedProvider]} account, as requested; none can run now${next ? ` (earliest reset ${new Date(next).toLocaleString()})` : ''}. Ask the coordinator to let any provider take it if it should not wait.`, { taskId: t.id, level: 'attention' });
+          }
+          continue;
+        }
+      }
       if (!a) {
         noAccount++;
         const last = this.lastNoAccountNotice.get(p.id) ?? 0;
@@ -551,6 +616,7 @@ export class Orchestrator {
       byRole.set(t.role, (byRole.get(t.role) ?? 0) + 1);
       active.push({ ...t, status: 'running' });
       accounts = accounts.map(x => (x.id === a.id ? { ...x, running: (x.running ?? 0) + 1 } : x));
+      started.push(t.id);
       const pr = this.launch(p, t, a);
       this.inflight.add(pr);
       void pr.finally(() => this.inflight.delete(pr));
@@ -561,6 +627,35 @@ export class Orchestrator {
       const next = accounts.map(x => x.enabled && x.cooldownUntil && x.cooldownUntil > nowIso ? x.cooldownUntil : null).filter((x): x is string => !!x).sort()[0] ?? null;
       this.setWaiting(p.id, { nextReset: next, tasks: noAccount });
     } else if (launched || active.length) this.setWaiting(p.id, null);
+    return started;
+  }
+
+  /** Why each waiting task of a project does not run, from the last scheduling pass (in memory; sent to the UI when it changes). */
+  readonly waitReasons = new Map<string, WaitReason & { projectId: string }>();
+
+  /** Record the reason for every pending or interrupted task that did not start; clear it for the rest. */
+  private explainWaits(p: Project, started: string[]) {
+    if (getProject(p.id)?.archived || removingProjects.has(p.id)) return;
+    const all = listTasks(p.id);
+    const accounts = listAccounts();
+    const active = all.filter(t => t.status === 'running' || started.includes(t.id));
+    const seen = new Set<string>();
+    for (const t of all) {
+      if (!['pending', 'interrupted'].includes(t.status) || started.includes(t.id)) continue;
+      let r: WaitReason | null = null;
+      try { r = waitReason(p, t, accounts, all, active); } catch { /* an explanation never breaks scheduling */ }
+      if (!r) continue;
+      seen.add(t.id);
+      const prev = this.waitReasons.get(t.id);
+      if (prev && prev.code === r.code && prev.text === r.text && prev.until === r.until) continue;
+      this.waitReasons.set(t.id, { ...r, projectId: p.id });
+      bus.emitEvent('task.wait', p.id, { id: t.id, reason: r }, false);
+    }
+    for (const [id, r] of this.waitReasons) {
+      if (r.projectId !== p.id || seen.has(id)) continue;
+      this.waitReasons.delete(id);
+      bus.emitEvent('task.wait', p.id, { id, reason: null }, false);
+    }
   }
 
   /** Issue #5: an account became usable again (quota reset, login, re-enabled): tell waiting projects and schedule now. */
@@ -623,7 +718,7 @@ export class Orchestrator {
         }
       } else {
         updateTask(t.id, { status: 'interrupted', attempts, accountId: null, error: out.reason });
-        if (accountProblem) postMessage(p.id, 'system', `${shortId(t)} paused on ${account.id}: ${out.reason}. It will be handed to the next available account.`, { taskId: t.id, level: 'handoff' });
+        if (accountProblem) postMessage(p.id, 'system', `${shortId(t)} paused on ${account.id}: ${out.reason}. It will be handed to the next available ${t.requestedProvider ? `${PROVIDER_LABEL[t.requestedProvider]} ` : ''}account.`, { taskId: t.id, level: 'handoff' });
       }
       return;
     }
@@ -737,7 +832,7 @@ export class Orchestrator {
         ? 'Build the whole project described by the brief and the acceptance criteria on your own: design (short ARCHITECTURE.md), implement, ' +
           'test, review your own diff, and verify every acceptance criterion by running its check. Report the verification in `evaluation`.'
         : `The project is not complete yet. Close these gaps (change the code where needed), then re-check the affected criteria and report every criterion in \`evaluation\`:\n${gaps}`,
-      laneFrom: prev, acIds: openIds, pinnedAccountId: prev?.pinnedAccountId ?? null,
+      laneFrom: prev, acIds: openIds, pinnedAccountId: prev?.pinnedAccountId ?? null, choice: prev ? inheritedChoice(prev) : undefined,
     });
     updateProject(p.id, { phase: 'solo' });
   }
@@ -967,7 +1062,7 @@ export class Orchestrator {
       description: `Address the review comments for task ${shortId(target)} ("${target.title}").\n\nOriginal task:\n${target.description}`,
       acceptance: target.acceptance, paths: target.paths,
       // Back to the author: same account and worktree, so its CLI conversation is resumed instead of re-reading everything.
-      authorAccountId: target.authorAccountId, lastAccountId: target.authorAccountId,
+      authorAccountId: target.authorAccountId, lastAccountId: target.authorAccountId, choice: carriedChoice(target),
     });
   }
 
@@ -1014,6 +1109,7 @@ export class Orchestrator {
       title: `Resolve merge conflicts for ${shortId(t)}`, role: 'integrator', kind: 'integrate', parentId: t.id, adhoc: t.adhoc,
       branch: t.branch, worktree: t.worktree, priority: 98, paths: t.paths,
       description: `Branch ${t.branch} conflicts with ${baseRef(p)}:\n${r.detail.slice(0, 1500)}`,
+      choice: carriedChoice(t),
       lastAccountId: t.authorAccountId, // the author's conversation knows this branch best
     });
   }
@@ -1059,7 +1155,7 @@ export class Orchestrator {
     for (const f of r.follow_up_tasks) {
       if (budget-- <= 0) { postMessage(p.id, 'system', `Task budget reached; follow-up "${f.title}" not created.`); break; }
       const role = f.role || 'implementer';
-      createTask(p.id, { title: f.title, description: f.description, role, kind: role === 'implementer' ? 'build' : 'custom', acceptance: f.acceptance, acIds: f.ac_ids, priority: f.priority ?? 60, parentId: null, paths: f.paths, originSessionId: t.originSessionId, skills: t.skills });
+      createTask(p.id, { title: f.title, description: f.description, role, kind: role === 'implementer' ? 'build' : 'custom', acceptance: f.acceptance, acIds: f.ac_ids, priority: f.priority ?? 60, parentId: null, paths: f.paths, originSessionId: t.originSessionId, skills: t.skills, choice: cleanRating(f) });
     }
   }
 

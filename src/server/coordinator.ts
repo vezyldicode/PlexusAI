@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { AgentResultSchema, CoordinatorOutputSchema, type ChatActivity, type ChatMessage, type Request, type ChatSession, type CoordinatorAction, type CoordinatorOutput, type Project, type ProjectSettings, type Task } from '../shared/types.ts';
+import { AgentResultSchema, CoordinatorOutputSchema, type ChatActivity, type ChatMessage, type Request, type ChatSession, type CoordinatorAction, type CoordinatorOutput, type Project, type ProjectSettings, type Provider, type Task } from '../shared/types.ts';
 import { applyClassification, getAccount, listAccounts, runningByAccount } from './accounts.ts';
 import { adapterFor } from './adapters/index.ts';
 import type { McpServerSpec } from './adapters/types.ts';
@@ -12,7 +12,8 @@ import { closeRequest, createRequest, findRequest, hasCharter, latestReviewRound
 import { adoptIntoRequest, requestForFollowUp, type RequestChoice } from './request-grouping.ts';
 import { latestLead, leadState, planRequest, resumeLead } from './request-lead.ts';
 import { now } from './db.ts';
-import { effortForRun } from './models.ts';
+import { cleanRating, sameModel } from './levels.ts';
+import { cachedModels, effortForRun } from './models.ts';
 import { bus, recentEvents } from './events.ts';
 import { appRoot, ensure, paths } from './paths.ts';
 import {
@@ -21,10 +22,10 @@ import {
 import { buildCoordinatorPrompt, buildCoordinatorSystem, buildCoordinatorTurnPrompt, type StatusDigest } from './prompts.ts';
 import { getRole } from './roles.ts';
 import { runtime } from './runtime.ts';
-import { countByStatus, createTask, findTask, getTask, listTasks, setStatus, shortId, updateTask } from './tasks.ts';
+import { countByStatus, createTask, findTask, getTask, listRuns, listTasks, setStatus, shortId, updateTask, type TaskChoice } from './tasks.ts';
 import { orchestrator, pickAccount } from './orchestrator.ts';
 import { addWorktree, commitAll, deleteBranchIfMerged, git, hasCommitsAhead, removeWorktree, revParse, snapshotCommit } from './util/git.ts';
-import { resumeWorthIt, ROLE_EFFORT } from './worker.ts';
+import { COORDINATOR_EFFORT, resumeWorthIt, taskModelChoice } from './worker.ts';
 import { addDirective, formatScope } from './directives.ts';
 import { appConfig } from './config.ts';
 import { absorbCheckout, autoCommit, baseRef, ensureBase } from './checkout.ts';
@@ -90,7 +91,7 @@ export function statusDigest(projectId: string, since?: string | null, sessionId
     return `R${r.seq} ${JSON.stringify(r.title)}${r.id === current ? ' (default)' : ''}${charter}${stage && stage !== 'open' ? ` · ${stage}` : ''}${lead ? ` · lead ${shortId(lead)}` : ''}${held != null ? ` · escalated: ${held}` : ''} · ${work.map(shortId).join(',') || '-'} · sessions: ${chats.map(s => s.title || s.id).join(', ') || '-'}`;
   }).join('\n');
   const active = tasks.filter(t => !['done', 'cancelled'].includes(t.status));
-  const fmt = (t: Task) => `${shortId(t)} [${t.status}] (${t.role}${t.accountId ? ` @${t.accountId}` : ''}${t.pinnedAccountId ? ` pin:${t.pinnedAccountId}` : ''}) ${t.title}` +
+  const fmt = (t: Task) => `${shortId(t)} [${t.status}] (${t.role}${t.accountId ? ` @${t.accountId}` : ''}${t.pinnedAccountId ? ` pin:${t.pinnedAccountId}` : ''}${t.requestedProvider ? ` only:${t.requestedProvider}` : ''}${t.intelligence || t.thoroughness ? ` rated:${t.intelligence ?? '-'}/${t.thoroughness ?? '-'}` : ''}) ${t.title}` +
     `${t.deps.length ? ` deps:${t.deps.map(d => d.split('-').pop()).join(',')}` : ''}${t.paths.length ? ` paths:${t.paths.slice(0, 4).join(',')}` : ''}${t.error ? ` — ${t.error.slice(0, 150)}` : ''}`;
   const accounts = listAccounts().map(a => `${a.id} (${a.provider}) ${a.enabled ? a.state : 'disabled'}${a.cooldownUntil ? ` until ${a.cooldownUntil}` : ''}` +
     `${a.quota?.primary ? ` 5h:${a.quota.primary.usedPercent ?? '?'}%` : ''}${a.quota?.secondary ? ` week:${a.quota.secondary.usedPercent ?? '?'}%` : ''} running:${a.running ?? 0}`).join('\n');
@@ -163,6 +164,36 @@ const accountRef = (ref: string) => {
   if (!a) throw new Error(`unknown account ${ref}`);
   return a.id;
 };
+
+const PROVIDERS: Provider[] = ['claude', 'codex', 'mock'];
+
+/** The provider the user asked for: undefined = not said, null = "auto" (any). It must be one that can ever run. */
+export const providerRef = (ref: string | null | undefined): Provider | null | undefined => {
+  if (ref === undefined) return undefined;
+  const id = (ref ?? '').trim().toLowerCase();
+  if (!id || id === 'auto') return null;
+  const provider = PROVIDERS.find(x => x === id);
+  if (!provider) throw new Error(`unknown provider ${ref}`);
+  if (!listAccounts().some(a => a.enabled && a.provider === provider)) throw new Error(`no enabled ${provider} account`);
+  return provider;
+};
+
+/** A pinned account and a requested provider must agree. */
+export function checkPin(accountId: string | null | undefined, provider: Provider | null | undefined): void {
+  const a = accountId && provider ? getAccount(accountId) : null;
+  if (a && a.provider !== provider) throw new Error(`${a.id} is a ${a.provider} account, but ${provider} was requested`);
+}
+
+/** Whether a new single agent with this choice would run on the account and model that hold a conversation it could continue. */
+function canContinue(p: Project, choice: TaskChoice, accountId: string | null, model: string | null | undefined): boolean {
+  const a = accountId ? getAccount(accountId) : null;
+  if (!a) return true;
+  if (choice.requestedProvider && choice.requestedProvider !== a.provider) return false;
+  if (model === undefined) return true; // not known: decided when the run starts
+  const models = cachedModels(a);
+  const fake = { kind: 'solo', role: 'solo', models: {}, efforts: {}, ...choice } as unknown as Task;
+  return sameModel(models, taskModelChoice(p, fake, getRole('solo'), a.provider, models).model, model);
+}
 
 const RESUME_HELD = 'resume held';
 
@@ -255,6 +286,7 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           break;
         }
         case 'add_task': {
+          const provider = providerRef(a.provider) ?? null;
           validateTaskAttachments(sessionId, attachedIds(a));
           const follows = followIds(a.follows);
           const requestId = workRequest(a.request, a.title, follows, a.charter, a.request_title);
@@ -266,7 +298,7 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           const refs = a.depends_on.map(d => findTask(projectId, d)).filter((x): x is Task => !!x);
           const kept = request ? refs.filter(d => d.adhoc || d.status === 'done') : refs;
           const dropped = refs.filter(d => !kept.includes(d));
-          const t = createTask(projectId, { title: a.title, description: a.description, role: a.role, kind: a.role === 'implementer' ? 'build' : 'custom', deps: kept.map(d => d.id), priority: a.priority ?? 70, originSessionId: sessionId, adhoc: request, requestId, follows, context: a.context, skills: [...new Set([...requiredSkills, ...(a.skills ?? [])])] });
+          const t = createTask(projectId, { title: a.title, description: a.description, role: a.role, kind: a.role === 'implementer' ? 'build' : 'custom', deps: kept.map(d => d.id), priority: a.priority ?? 70, originSessionId: sessionId, adhoc: request, requestId, follows, context: a.context, choice: { ...cleanRating(a), requestedProvider: provider }, skills: [...new Set([...requiredSkills, ...(a.skills ?? [])])] });
           copyTaskAttachments(sessionId, attachedIds(a), t.id);
           done.push(`added ${shortId(t)} "${t.title}"${request ? ` (runs now for this request; the ${status} pipeline is not touched)` : ''}` +
             (dropped.length ? `; not waiting for ${dropped.map(shortId).join(', ')} (paused pipeline work)` : ''));
@@ -280,22 +312,23 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           // it can (it knows what was just investigated and agreed); otherwise it continues the last single agent when that
           // one is still cheap to resume (it knows the code already), unless asked for a fresh one.
           const pin = a.account ? accountRef(a.account) : null;
+          const provider = providerRef(a.provider) ?? null;
+          checkPin(pin, provider);
+          const choice: TaskChoice = { ...cleanRating({ ...a, intelligence: a.intelligence ?? (a.size === 'small' ? 'standard' : undefined) }), requestedProvider: provider };
           // Reusing the last agent's conversation (soloLane) is not "follows": only an explicit follows links the tasks.
           const follows = followIds(a.follows);
           const requestId = workRequest(a.request, a.title, follows, a.charter, a.request_title);
           // The code the coordinator pointed at goes into a fresh agent's prompt instead of forking this whole chat.
-          // Small work runs on the implementer's (lighter) model: a conversation of another model cannot be continued
-          // from its cache, so it neither forks nor continues an earlier agent.
-          const small = a.size === 'small';
+          // A conversation of another model (or provider) cannot be continued from its cache: such work starts fresh.
           const context = (a.context ?? []).filter(x => typeof x === 'string' && x.trim()).slice(0, 20);
-          const fork = a.fresh || small || context.length ? null : coordinatorFork(projectId, sessionId, turn);
-          const forkOk = fork && (!pin || pin === fork.cliAccountId);
-          const lane = a.fresh || small || forkOk ? null : soloLane(projectId, sessionId);
-          const t = createTask(projectId, { title: a.title, description: a.description, role: 'solo', kind: 'solo', priority: 75, originSessionId: sessionId, adhoc: true, laneFrom: lane, pinnedAccountId: pin, requestId, follows, context, skills: [...new Set([...requiredSkills, ...(a.skills ?? [])])] });
+          const fork = a.fresh || context.length ? null : coordinatorFork(projectId, sessionId, turn);
+          const forkOk = fork && (!pin || pin === fork.cliAccountId) && canContinue(mustProject(projectId), choice, fork.cliAccountId!, session()?.coordAccountId === fork.cliAccountId ? session()!.coordModel : undefined);
+          const last = a.fresh || forkOk ? null : soloLane(projectId, sessionId);
+          const lane = last && canContinue(mustProject(projectId), choice, last.cliAccountId, listRuns(last.id).filter(r => r.accountId === last.cliAccountId).at(-1)?.model) ? last : null;
+          const t = createTask(projectId, { title: a.title, description: a.description, role: 'solo', kind: 'solo', priority: 75, originSessionId: sessionId, adhoc: true, laneFrom: lane, pinnedAccountId: pin, requestId, follows, context, choice, skills: [...new Set([...requiredSkills, ...(a.skills ?? [])])] });
           copyTaskAttachments(sessionId, attachedIds(a), t.id);
           if (forkOk) updateTask(t.id, fork!, true);
-          if (small) updateTask(t.id, { models: { ...getRole('implementer').models } }, true);
-          done.push(`${shortId(t)} "${t.title}" started (single agent${small ? ' on the lighter model' : ''}${forkOk ? ', continuing from this conversation' : t.laneFrom && lane ? `, continuing ${shortId(lane)}'s conversation` : ''}${context.length ? `, with ${context.length} code reference(s) read for it` : ''})`);
+          done.push(`${shortId(t)} "${t.title}" started (single agent${provider ? ` on ${provider}` : ''}${forkOk ? ', continuing from this conversation' : t.laneFrom && lane ? `, continuing ${shortId(lane)}'s conversation` : ''}${context.length ? `, with ${context.length} code reference(s) read for it` : ''})`);
           void orchestrator.tick();
           break;
         }
@@ -304,7 +337,10 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
           session();
           const follows = followIds(a.follows);
           const joined = (follows ?? []).some(f => getTask(f)?.requestId);
-          const t = orchestrator.continueTask(prev.id, a.instructions, a.title, sessionId, false, attachedIds(a), follows);
+          const provider = providerRef(a.provider);
+          checkPin(prev.pinnedAccountId, provider);
+          const t = orchestrator.continueTask(prev.id, a.instructions, a.title, sessionId, false, attachedIds(a), follows,
+            { ...cleanRating(a), ...(provider !== undefined && { requestedProvider: provider }) });
           if (t.id !== prev.id && a.context?.length) updateTask(t.id, { context: a.context.slice(0, 20) }, true);
           if (requiredSkills.length || a.skills?.length) updateTask(t.id, { skills: [...new Set([...(t.skills ?? []), ...requiredSkills, ...(a.skills ?? [])])] });
           // Continuing standalone work grouped both into a new Request: name it and give it the charter sent with it.
@@ -343,8 +379,18 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
         case 'assign_account': {
           const t = task(a.task_id);
           const id = accountRef(a.account);
+          checkPin(id, t.requestedProvider);
           updateTask(t.id, { pinnedAccountId: id });
           done.push(id ? `${shortId(t)} pinned to ${id}` : `${shortId(t)} unpinned`);
+          void orchestrator.tick();
+          break;
+        }
+        case 'assign_provider': {
+          const t = task(a.task_id);
+          const provider = providerRef(a.provider) ?? null;
+          checkPin(t.pinnedAccountId, provider);
+          updateTask(t.id, { requestedProvider: provider });
+          done.push(`${shortId(t)} ${provider ? `runs only on ${provider}` : 'may run on any provider'}${t.status === 'running' ? ' from its next run' : ''}`);
           void orchestrator.tick();
           break;
         }
@@ -356,7 +402,13 @@ export function applyActions(projectId: string, actions: CoordinatorAction[], by
         case 'cancel_task': { const t = task(a.task_id); orchestrator.cancelTask(t.id); done.push(`cancelled ${shortId(t)}`); break; }
         case 'retry_task': { const t = task(a.task_id); orchestrator.retryTask(t.id); done.push(`retrying ${shortId(t)}`); break; }
         case 'reprioritize': { const t = task(a.task_id); updateTask(t.id, { priority: a.priority }); done.push(`${shortId(t)} priority → ${a.priority}`); break; }
-        case 'update_task': { const t = task(a.task_id); updateTask(t.id, { description: a.description }); done.push(`updated ${shortId(t)}`); break; }
+        case 'update_task': {
+          const t = task(a.task_id), rating = cleanRating(a);
+          if (a.description === undefined && !Object.keys(rating).length) throw new Error('nothing to update');
+          updateTask(t.id, { ...(a.description !== undefined && { description: a.description }), ...rating });
+          done.push(`updated ${shortId(t)}`);
+          break;
+        }
         case 'record_decision': recordDecision(p, a, `user via ${by}`); done.push(`decision "${a.title}" recorded`); break;
         case 'add_directive': {
           const scope = { for: (a.for ?? []).map(x => x.trim().toLowerCase()).filter(Boolean), paths: (a.paths ?? []).map(x => x.trim()).filter(Boolean) };
@@ -658,7 +710,7 @@ export function coordinatorTarget(p: Project, session?: Pick<ChatSession, 'coord
   const pinned = pinnedId && pinnedId !== storedId && !(storedId && session?.coordAuto) ? canRun(pinnedId) : null;
   const account = pinned ?? pickAccount(p, fake, accounts.filter(a => a.id !== storedId));
   const model = account ? p.settings.coordinatorModels?.[account.provider] || role.models[account.provider] : undefined;
-  const effort = account ? p.settings.coordinatorEfforts?.[account.provider] || role.efforts?.[account.provider] || ROLE_EFFORT.coordinator : undefined;
+  const effort = account ? p.settings.coordinatorEfforts?.[account.provider] || role.efforts?.[account.provider] || COORDINATOR_EFFORT : undefined;
   let moved: { from: string; why: string } | null = null;
   if (storedId) {
     const a = accounts.find(x => x.id === storedId);
@@ -701,8 +753,8 @@ export function setSessionChoice(sessionId: string, patch: { accountId?: string 
   const keep = !!s.coordAccountId && getAccount(s.coordAccountId)?.provider === prov;
   const model = 'model' in patch ? patch.model || role.models[prov] || null
     : keep ? s.coordModel : p.settings.coordinatorModels?.[prov] || role.models[prov] || null;
-  const effort = 'effort' in patch ? patch.effort || role.efforts?.[prov] || ROLE_EFFORT.coordinator
-    : keep ? s.coordEffort : p.settings.coordinatorEfforts?.[prov] || role.efforts?.[prov] || ROLE_EFFORT.coordinator;
+  const effort = 'effort' in patch ? patch.effort || role.efforts?.[prov] || COORDINATOR_EFFORT
+    : keep ? s.coordEffort : p.settings.coordinatorEfforts?.[prov] || role.efforts?.[prov] || COORDINATOR_EFFORT;
   setSessionCoordinator(s.id, { accountId: acc.id, model, effort, auto });
   // The choice is also the project's default, so new chats start from it instead of going back to automatic selection.
   const settings: Partial<ProjectSettings> = {};

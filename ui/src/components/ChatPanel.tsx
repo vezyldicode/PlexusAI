@@ -6,6 +6,7 @@ import type { Account, ChatActivity, ChatMessage, ChatStep, ChatSession, Project
 import { ContextMenu, Dot, Ic, label, Tokens, UsageBreakdown, fmtTokens } from '../ui.tsx';
 import { ComposerGrip, useDraft, useStored } from '../layout.tsx';
 import { COORDINATOR } from '../network/layout.ts';
+import { activityText, waitText } from '../activity-text.ts';
 import { taskReportOf } from '../task-report.ts';
 import { groupEvents, parsePlan, PlanCard, ToolGroup } from '../activity.tsx';
 import { effortsFor, shownModel, useModels } from '../models.tsx';
@@ -13,6 +14,7 @@ import { ModelEffort, modelLabel } from '../settings.tsx';
 import { Markdown, plain } from '../markdown.tsx';
 import { MarkdownEditor, type ComposerBox } from './MarkdownComposer.tsx';
 import { SlashMenu, useSlashMenu } from './SlashMenu.tsx';
+import { ChoiceList, type Choice } from './ChoiceList.tsx';
 
 interface Props {
   s: Plexus;
@@ -280,7 +282,8 @@ function useCoordinatorOptions(project: Project, accounts: Account[], sessionId:
   const pinnedId = own ? (target!.auto ? null : target!.accountId) : projPinId;
   const pinned = pinnedId ? accounts.find(a => a.id === pinnedId) : undefined;
   const sessionProvider = inSession ? target?.provider ?? null : null;
-  const providers: Provider[] = sessionProvider ? [sessionProvider] : pinned ? [pinned.provider] : [...new Set(accounts.filter(a => a.enabled).map(a => a.provider))];
+  const activeProvider = target?.provider ?? pinned?.provider;
+  const providers = [...new Set([...(activeProvider ? [activeProvider] : []), ...accounts.filter(a => a.enabled).map(a => a.provider)])];
   const done = () => { setSaves(n => n + 1); reload(); };
   const fail = (e: Error) => onError(e.message);
   const patchSession = (b: Record<string, string | null>) => api('PATCH', `/api/chat-sessions/${sessionId}/coordinator`, b).then(done).catch(fail);
@@ -309,48 +312,61 @@ function useCoordinatorOptions(project: Project, accounts: Account[], sessionId:
     effort,
     state: pinned ? (pinned.enabled ? pinned.state : 'disabled') : null,
   };
-  return { catalog, pinnedId, pinned, providers, setAccount, setModel, setEffort, valuesFor, summary };
+  return { catalog, pinnedId, providers, activeProvider, sessionProvider, inSession, setAccount, setModel, setEffort, valuesFor, summary };
+}
+
+function AccountChoice({ accounts, pinnedId, onChoose }: {
+  accounts: Account[]; pinnedId?: string | null; onChoose: (id: string | null) => void;
+}) {
+  const choices: (Choice & { id: string | null })[] = [
+    { id: null, label: 'Automatic', title: 'Plexus picks an account with quota left' },
+    ...accounts.filter(a => a.enabled || a.id === pinnedId).sort((a, b) => a.provider.localeCompare(b.provider)).map(a => {
+      const state = a.enabled ? a.state : 'disabled';
+      return { id: a.id, label: a.label || a.id, group: PROVIDER_NAME[a.provider], icon: <Dot state={state} />, title: `${a.id} · ${label(state)}` };
+    }),
+  ];
+  if (pinnedId && !choices.some(c => c.id === pinnedId)) choices.push({ id: pinnedId, label: pinnedId, title: 'Account unavailable' });
+  return <div className="me-row"><span className="me-label">Account</span>
+    <ChoiceList label="Account" choices={choices} selected={choices.findIndex(c => c.id === (pinnedId ?? null))}
+      onChoose={i => onChoose(choices[i].id)} /></div>;
+}
+
+function ProviderControls({ active, sessionReadOnly, ...props }: React.ComponentProps<typeof ModelEffort> & {
+  active: boolean; sessionReadOnly?: boolean;
+}) {
+  const controls = <ModelEffort {...props} disabled={sessionReadOnly} className="coord-me" />;
+  if (active && !sessionReadOnly) return <div className="coord-provider">{controls}</div>;
+  const { catalog, provider, inherited } = props;
+  const model = props.model || inherited?.model || catalog[provider]?.find(m => m.isDefault)?.id;
+  const effort = props.effort || inherited?.effort || effortsFor(catalog, provider, model).defaultEffort;
+  return <details className="coord-provider" open={active || undefined}>
+    <summary>On {PROVIDER_NAME[provider]}: {modelLabel(catalog, provider, model)} · {effort || 'default effort'}</summary>
+    {sessionReadOnly ? <fieldset disabled><legend>Choose a {PROVIDER_NAME[provider]} account to edit this chat</legend>{controls}</fieldset> : controls}
+  </details>;
 }
 
 function CoordinatorPicker({ o, accounts, onClose }: { o: ReturnType<typeof useCoordinatorOptions>; accounts: Account[]; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const out = (e: MouseEvent) => { const t = e.target as HTMLElement; if (!ref.current?.contains(t) && !t.closest('.coord-chip')) onClose(); };
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
-    addEventListener('mousedown', out); ref.current?.addEventListener('keydown', key);
-    const el = ref.current;
-    return () => { removeEventListener('mousedown', out); el?.removeEventListener('keydown', key); };
+    const out = (e: MouseEvent) => { const t = e.target as HTMLElement; if (!ref.current?.contains(t) && !t.closest('.coord-chip, .node-model')) onClose(); };
+    addEventListener('mousedown', out);
+    return () => removeEventListener('mousedown', out);
   }, [onClose]);
-  const enabled = accounts.filter(a => a.enabled);
   return (
-    <div ref={ref} className="coord-panel" role="dialog" aria-label="Coordinator model">
+    <div ref={ref} className="coord-panel" role="dialog" aria-label="Coordinator model" onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } }}>
       <div className="coord-panel-head">
         <span>Coordinator answers with</span>
         <button className="icon-btn" title="Close" aria-label="Close" onClick={onClose}><Ic i={X} size={14} /></button>
       </div>
       <div className="me coord-me">
-        <div className="me-row">
-          <span className="me-label">Account</span>
-          <div className="seg" role="radiogroup" aria-label="Account">
-            <button role="radio" aria-checked={!o.pinnedId} title="Plexus picks an account with quota left" onClick={() => void o.setAccount(null)}>Automatic</button>
-            {enabled.map(a => (
-              <button key={a.id} role="radio" aria-checked={o.pinnedId === a.id} title={`${a.id} · ${PROVIDER_NAME[a.provider]}${a.state === 'ok' ? '' : ` · ${label(a.state)}`}`}
-                onClick={() => void o.setAccount(a.id)}>
-                <Dot state={a.state} />{a.label || a.id}
-              </button>
-            ))}
-            {o.pinnedId && !o.pinned && <button role="radio" aria-checked className="warn" title="This account no longer exists">{o.pinnedId}</button>}
-          </div>
-        </div>
+        <AccountChoice accounts={accounts} pinnedId={o.pinnedId} onChoose={o.setAccount} />
       </div>
       {o.providers.map(p => {
         const v = o.valuesFor(p);
         return (
-          <div key={p} className="coord-provider">
-            {!o.pinned && o.providers.length > 1 && <div className="coord-provider-name">On {PROVIDER_NAME[p]} accounts</div>}
-            <ModelEffort className="coord-me" provider={p} catalog={o.catalog} model={v.model} effort={v.effort} inherited={v.inherited}
+            <ProviderControls key={p} active={p === o.activeProvider} sessionReadOnly={o.inSession && p !== o.sessionProvider}
+              provider={p} catalog={o.catalog} {...v}
               onModel={m => void o.setModel(p, m)} onEffort={e => void o.setEffort(p, e)} />
-          </div>
         );
       })}
       {!o.providers.length && <div className="sub coord-empty">Enable an account in Settings to choose a model</div>}
@@ -638,53 +654,56 @@ function TokenStat({ total, runs, run }: { total: TokenUsage; runs: number; run?
   );
 }
 
-const FROM: Record<TaskModelInfo['modelFrom'], string> = { task: 'set for this task', coordinator: 'coordinator setting', role: 'role default', plexus: 'Plexus default for the role', default: 'CLI default' };
+const FROM: Record<TaskModelInfo['modelFrom'], string> = { task: 'set for this task', rating: 'rating of this task', coordinator: 'coordinator setting', role: 'role default', plexus: 'default rating of the role', default: 'CLI default' };
+
+/** How a task was rated, for people: "advanced · thorough" (an axis that was not rated follows the role). */
+const ratingText = (t: Task) => [t.intelligence ? `${t.intelligence} intelligence` : '', t.thoroughness ? `${t.thoroughness} work` : ''].filter(Boolean).join(' · ');
 
 /** Account, model and effort for one task: what its next run (or its continuation) uses. Disabled while it runs. */
-function AgentPicker({ task, info, accounts, catalog, onError, reload, onClose }: {
+export function AgentPicker({ task, info, accounts, catalog, onError, reload, onClose }: {
   task: Task; info: TaskModelInfo; accounts: Account[]; catalog: ReturnType<typeof useModels>; onError: (e: string) => void; reload: () => void; onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const out = (e: MouseEvent) => { const t = e.target as HTMLElement; if (!ref.current?.contains(t) && !t.closest('.coord-chip')) onClose(); };
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
-    addEventListener('mousedown', out); ref.current?.addEventListener('keydown', key);
-    const el = ref.current;
-    return () => { removeEventListener('mousedown', out); el?.removeEventListener('keydown', key); };
+    const out = (e: MouseEvent) => { const t = e.target as HTMLElement; if (!ref.current?.contains(t) && !t.closest('.coord-chip, .node-model')) onClose(); };
+    addEventListener('mousedown', out);
+    return () => removeEventListener('mousedown', out);
   }, [onClose]);
   const patch = (body: Record<string, unknown>) => api('PATCH', `/api/tasks/${task.id}`, body).then(reload).catch(e => onError(e.message));
-  const enabled = accounts.filter(a => a.enabled);
+  const only = task.requestedProvider;
+  const allProviders = [...new Set(accounts.filter(a => a.enabled).map(a => a.provider))];
   const pinned = task.pinnedAccountId ? accounts.find(a => a.id === task.pinnedAccountId) : undefined;
-  const providers: Provider[] = pinned ? [pinned.provider] : [...new Set([info.provider, ...enabled.map(a => a.provider)])];
+  const activeProvider = only ?? pinned?.provider ?? info.provider;
+  const providers = [...new Set([activeProvider, ...allProviders])];
   const finished = ['done', 'failed', 'cancelled'].includes(task.status);
   return (
-    <div ref={ref} className="coord-panel" role="dialog" aria-label={`T${task.seq} model`}>
+    <div ref={ref} className="coord-panel" role="dialog" aria-label={`T${task.seq} model`} onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } }}>
       <div className="coord-panel-head">
         <span>{finished ? 'Used when you continue this agent' : 'Used from its next run'}</span>
         <button className="icon-btn" title="Close" aria-label="Close" onClick={onClose}><Ic i={X} size={14} /></button>
       </div>
       <div className="me coord-me">
-        <div className="me-row">
-          <span className="me-label">Account</span>
-          <div className="seg" role="radiogroup" aria-label="Account">
-            <button role="radio" aria-checked={!task.pinnedAccountId} title="Plexus picks an account with quota left" onClick={() => void patch({ pinnedAccountId: null })}>Automatic</button>
-            {enabled.map(a => (
-              <button key={a.id} role="radio" aria-checked={task.pinnedAccountId === a.id} title={`${a.id} · ${PROVIDER_NAME[a.provider]} · another account takes over while it cannot run`}
-                onClick={() => void patch({ pinnedAccountId: a.id })}>
-                <Dot state={a.state} />{a.label || a.id}
-              </button>
-            ))}
+        {(info.notes ?? []).map(n => <div key={n} className="me-row"><span className="me-label" /><span className="sub">{n}</span></div>)}
+        {(allProviders.length > 1 || only) && (
+          <div className="me-row">
+            <span className="me-label">Runs on</span>
+            <div className="seg" role="radiogroup" aria-label="Provider">
+              <button role="radio" aria-checked={!only} title="Plexus picks the provider" onClick={() => void patch({ requestedProvider: null })}>Any</button>
+              {[...new Set([...allProviders, ...(only ? [only] : [])])].map(p => (
+                <button key={p} role="radio" aria-checked={only === p} title={`Only on ${PROVIDER_NAME[p]}: the task waits while no ${PROVIDER_NAME[p]} account can run`}
+                  onClick={() => void patch({ requestedProvider: p })}>{PROVIDER_NAME[p]}</button>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
+        <AccountChoice accounts={accounts.filter(a => !only || a.provider === only)} pinnedId={task.pinnedAccountId}
+          onChoose={pinnedAccountId => void patch({ pinnedAccountId })} />
       </div>
       {providers.map(p => (
-        <div key={p} className="coord-provider">
-          {providers.length > 1 && <div className="coord-provider-name">On {PROVIDER_NAME[p]} accounts</div>}
-          <ModelEffort className="coord-me" provider={p} catalog={catalog} model={task.models?.[p]} effort={task.efforts?.[p]}
+          <ProviderControls key={p} active={p === activeProvider} provider={p} catalog={catalog} model={task.models?.[p]} effort={task.efforts?.[p]}
             inherited={p === info.provider ? { model: info.modelFrom !== 'task' ? info.model ?? undefined : undefined, effort: info.effortFrom !== 'task' ? info.effort ?? undefined : undefined } : undefined}
             onModel={m => void patch({ models: { ...task.models, [p]: m } })}
             onEffort={v => void patch({ efforts: { ...task.efforts, [p]: v } })} />
-        </div>
       ))}
     </div>
   );
@@ -751,6 +770,7 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
   const catalog = useModels();
   const isRunning = task.status === 'running';
   const last = useRef(0);
+  const mountedAt = useRef(Date.now());
 
   useEffect(() => {
     // While the agent streams, refresh at most every 1.5 s; otherwise load once.
@@ -795,7 +815,7 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
   const sm = shownModel(info);
   const chipModel = info ? withProvider(PROVIDER_NAME[info.provider], modelLabel(catalog, info.provider, sm.model)) : 'Model';
   const chipTitle = !info ? 'Model and effort' : !info.editable ? 'Running: the model and effort of a run cannot change while it runs'
-    : `Model: ${FROM[info.modelFrom]} · effort: ${FROM[info.effortFrom]}. Click to change`;
+    : `Model: ${FROM[info.modelFrom]} · effort: ${FROM[info.effortFrom]}${ratingText(task) ? ` · rated ${ratingText(task)}` : ''}${task.requestedProvider ? ` · only on ${PROVIDER_NAME[task.requestedProvider]}, as requested` : ''}. Click to change`;
 
   // Last error, or the result, folded above the message box.
   const failedNow = !!task.error && task.status !== 'done';
@@ -826,7 +846,7 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
         {runs && !runs.length && (
           <>
             <div className="msg m-user"><div className="msg-text">{task.description || task.title}</div></div>
-            <div className="stream-empty">{task.status === 'pending' ? 'Waiting for an account and its dependencies' : 'Not run yet'}</div>
+            {task.status === 'pending' ? <div className="task-now" aria-live="polite"><span className="task-now-text">{waitText(s.waits[task.id])}</span></div> : <div className="stream-empty">Not run yet</div>}
           </>
         )}
         {runs?.map((run, ri) => (
@@ -859,7 +879,13 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
             {run.endedAt && <RunEnd run={run} />}
           </div>
         ))}
-        {isRunning && <div className="typing live" aria-label="Working"><span /><span /><span /></div>}
+        {isRunning && (
+          <div className="task-now" aria-live="polite">
+            <div className="typing live"><span /><span /><span /></div>
+            <span className="task-now-text">{activityText(s.steps[task.id]?.text, s.lastLine[task.id])}</span>
+            <Elapsed since={s.steps[task.id]?.since ?? mountedAt.current} />
+          </div>
+        )}
         <JumpToEnd follow={follow} />
       </div>
 

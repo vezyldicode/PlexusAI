@@ -2,7 +2,8 @@ import type { AgentResult, Project, Task } from '../shared/types.ts';
 import { getDb } from './db.ts';
 import { postMessage } from './projects.ts';
 import { getRequest, hasCharter, listRequests, setStage } from './requests.ts';
-import { createTask, findTask, listTasks, shortId, updateTask } from './tasks.ts';
+import { cleanRating } from './levels.ts';
+import { createTask, findTask, inheritedChoice, listTasks, shortId, updateTask } from './tasks.ts';
 import { baseRef } from './checkout.ts';
 import { git } from './util/git.ts';
 import { readRole } from './roles.ts';
@@ -47,7 +48,7 @@ export function createPlannedTasks(p: Project, plan: Task, items: NonNullable<Ag
     const t = createTask(p.id, {
       title: it.title, description: it.description, role, kind: scoped && role === 'solo' ? 'solo' : role === 'implementer' ? 'build' : 'custom',
       acceptance: it.acceptance, acIds: it.ac_ids, priority: it.priority ?? 50, paths: it.paths,
-      originSessionId: plan.originSessionId, skills: plan.skills, ...(scoped ? { requestId: plan.requestId, adhoc: true } : {}),
+      originSessionId: plan.originSessionId, skills: plan.skills, choice: cleanRating(it), ...(scoped ? { requestId: plan.requestId, adhoc: true } : {}),
     });
     if (it.key) refs.set(it.key, t.id);
     refs.set(it.title, t.id);
@@ -133,7 +134,7 @@ function applyLead(p: Project, lead: Task, result: AgentResult) {
     if (decision?.decision === 'adjust') {
       for (const item of decision.update_tasks ?? []) {
         const t = target(item.id);
-        if (t) { updateTask(t.id, { description: item.description }); changes.push(`updated ${shortId(t)}`); }
+        if (t) { updateTask(t.id, { ...(item.description !== undefined && { description: item.description }), ...cleanRating(item) }); changes.push(`updated ${shortId(t)}`); }
       }
       for (const id of decision.cancel_tasks ?? []) {
         const t = target(id);
@@ -177,10 +178,9 @@ export async function refreshLeads(p: Project) {
     }
     // Re-read after git awaits: a last merge may have finished while gathering evidence.
     if (!listTasks(p.id).some(t => t.requestId === r.id && t.role !== 'lead' && !terminal(t))) continue;
-    const checkpoint = createTask(p.id, { role: 'lead', kind: 'checkpoint', title: `Checkpoint R${r.seq}`,
+    createTask(p.id, { role: 'lead', kind: 'checkpoint', title: `Checkpoint R${r.seq}`,
       description: `Compare the merged work and remaining tasks with the charter and project goal. Return a lead decision.\n\nMerged since your last checkpoint:\n${notes.join('\n\n')}`,
-      requestId: r.id, adhoc: true, laneFrom: lead, originSessionId: lead.originSessionId, priority: 95, follows: finished.map(t => t.id) });
-    updateTask(checkpoint.id, { models: lead.models, efforts: lead.efforts }, true);
+      requestId: r.id, adhoc: true, laneFrom: lead, originSessionId: lead.originSessionId, priority: 95, follows: finished.map(t => t.id), choice: inheritedChoice(lead) });
     getDb().prepare('UPDATE request_leads SET seen = ? WHERE request_id = ?').run(JSON.stringify([...state.seen, ...finished.map(t => t.id)]), r.id);
   }
 }

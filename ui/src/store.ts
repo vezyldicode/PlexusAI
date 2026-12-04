@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Account, AcceptanceItemLike, ChatMessage, ChatStep, ChatSession, Project, ProjectUsage, Request, Task, TaskModelInfo } from './types.ts';
+import type { Account, AcceptanceItemLike, ChatMessage, ChatStep, ChatSession, Project, ProjectUsage, Request, Task, TaskModelInfo, WaitReason } from './types.ts';
 import { api, connectEvents, projectRequests, token, type PlexusEvent } from './api.ts';
 import { discardOnLeave } from './drafts.ts';
 import { parsePlan, planLine, type PlanItem } from './activity.tsx';
@@ -16,7 +16,7 @@ export interface LogLine { at: string; taskSeq: number; taskId: string; account:
 
 /** Set while work is ready but no account can take it (issue #5). */
 export interface Waiting { since: string; nextReset: string | null; tasks: number }
-export interface ProjectDetail { project: Project; tasks: Task[]; counts: Record<string, number>; acceptance: AcceptanceItemLike[]; waiting: Waiting | null; usage: ProjectUsage; models?: Record<string, TaskModelInfo> }
+export interface ProjectDetail { project: Project; tasks: Task[]; counts: Record<string, number>; acceptance: AcceptanceItemLike[]; waiting: Waiting | null; waits?: Record<string, WaitReason>; usage: ProjectUsage; models?: Record<string, TaskModelInfo> }
 
 export function usePlexus(selectedId: string | null) {
   const [projects, setProjects] = useState<Project[]>([]);
@@ -29,6 +29,10 @@ export function usePlexus(selectedId: string | null) {
   const [lastLine, setLastLine] = useState<Record<string, LogLine>>({});
   /** Bumped on every task.log event of the selected project, so open agent tabs can refresh. */
   const [logTick, setLogTick] = useState(0);
+  /** The step Plexus itself runs per task (worktree, install, checks), while it runs. */
+  const [steps, setSteps] = useState<Record<string, { text: string; since: number }>>({});
+  /** Why each waiting task does not run yet (from the server's last scheduling pass). */
+  const [waits, setWaits] = useState<Record<string, WaitReason>>({});
   const [activity, setActivity] = useState<PlexusEvent[]>([]);
   const [connected, setConnected] = useState(false);
   /** Chat sessions of the selected project, and the one on screen. */
@@ -75,7 +79,7 @@ export function usePlexus(selectedId: string | null) {
       d.tasks = d.tasks.map(t => ({ ...t, paths: t.paths ?? [], models: t.models ?? {} }));
       d.waiting ??= null;
       d.usage ??= { total: null, tasks: {}, byRole: {}, coordinator: null };
-      if (sel.current === id) setDetail(d);
+      if (sel.current === id) { setDetail(d); setWaits(d.waits ?? {}); }
     }).catch(e => { if (sel.current !== id) return; if (!/no such project/.test(e.message)) setError(e.message); setDetail(null); });
   }, []);
   const loadRequests = useCallback(() => {
@@ -179,6 +183,14 @@ export function usePlexus(selectedId: string | null) {
       debounce('logtick', () => setLogTick(x => x + 1), 400);
       return;
     }
+    if (e.type === 'task.wait') {
+      setWaits(m => { const { [e.data.id]: _gone, ...rest } = m; return e.data.reason ? { ...rest, [e.data.id]: e.data.reason } : rest; });
+      return;
+    }
+    if (e.type === 'task.step') {
+      setSteps(m => { const { [e.data.id]: _gone, ...rest } = m; return e.data.text ? { ...rest, [e.data.id]: { text: e.data.text, since: Date.now() } } : rest; });
+      return;
+    }
     if (e.type === 'chat.thinking') {
       setThinking(t => { const { [e.data.sessionId]: _gone, ...rest } = t; return e.data.thinking ? { ...rest, [e.data.sessionId]: e.data.account } : rest; });
       // The reply carries what was done (its meta.activity) from here on.
@@ -213,7 +225,7 @@ export function usePlexus(selectedId: string | null) {
   const [, setTick] = useState(0);
   useEffect(() => { const t = setInterval(() => setTick(x => x + 1), 5000); return () => clearInterval(t); }, []);
 
-  return { loaded, projects, accounts, detail, requests, messages, sessions, sessionId, setSessionId, createSession, leaveSession, loadSessions, loadRequests, logs, lastLine, logTick, activity, connected, thinking, live, error, setError, loadProjects, loadAccounts, loadDetail, loadMessages };
+  return { loaded, projects, accounts, detail, requests, messages, sessions, sessionId, setSessionId, createSession, leaveSession, loadSessions, loadRequests, logs, lastLine, steps, waits, logTick, activity, connected, thinking, live, error, setError, loadProjects, loadAccounts, loadDetail, loadMessages };
 }
 
 export type Plexus = ReturnType<typeof usePlexus>;

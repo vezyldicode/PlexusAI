@@ -71,7 +71,7 @@ export function failureSummary(output: string, max = 4000): string {
   return text.length > max ? `…\n${text.slice(-max)}` : text;
 }
 
-function runCommand(dir: string, command: string, timeoutMs: number): Promise<{ ok: boolean; ms: number; output: string }> {
+function runCommand(dir: string, command: string, timeoutMs: number, signal?: AbortSignal): Promise<{ ok: boolean; ms: number; output: string }> {
   return new Promise(resolve => {
     const started = Date.now();
     const child = spawn(command, { cwd: dir, shell: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
@@ -82,14 +82,20 @@ function runCommand(dir: string, command: string, timeoutMs: number): Promise<{ 
     child.stderr!.on('data', keep);
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs);
-    const done = (ok: boolean) => { clearTimeout(timer); resolve({ ok, ms: Date.now() - started, output: timedOut ? `${out}\n(timed out after ${Math.round(timeoutMs / 60000)} min)` : out }); };
+    // Dropping the pipes too: a process the kill misses must not keep the command (and the account slot) open.
+    const onAbort = () => { killTree(child); child.stdout!.destroy(); child.stderr!.destroy(); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const done = (ok: boolean) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve({ ok, ms: Date.now() - started, output: timedOut ? `${out}\n(timed out after ${Math.round(timeoutMs / 60000)} min)` : out }); };
     child.on('error', e => { out += `\n${e.message}`; done(false); });
     child.on('close', code => done(code === 0 && !timedOut));
   });
 }
 
-/** Run the commands in `dir` (all of them: a typecheck failure and a test failure are both worth knowing), cached by state. */
-export async function runChecks(dir: string, commands: string[], timeoutMs: number): Promise<CheckOutcome> {
+/**
+ * Run the commands in `dir` (all of them: a typecheck failure and a test failure are both worth knowing), cached by state.
+ * An abort kills the running command and starts no other; that outcome is not ok and not cached.
+ */
+export async function runChecks(dir: string, commands: string[], timeoutMs: number, signal?: AbortSignal, onCommand?: (command: string) => void): Promise<CheckOutcome> {
   const key = await worktreeKey(dir);
   const file = join(dir, CHECKS_FILE);
   try {
@@ -98,9 +104,13 @@ export async function runChecks(dir: string, commands: string[], timeoutMs: numb
   } catch { /* no cache yet */ }
   const runs: CheckRun[] = [];
   for (const command of commands) {
-    const r = await runCommand(dir, command, timeoutMs);
+    if (signal?.aborted) break;
+    onCommand?.(command);
+    const r = await runCommand(dir, command, timeoutMs, signal);
+    if (signal?.aborted) break;
     runs.push({ command, ok: r.ok, ms: r.ms, summary: r.ok ? '' : failureSummary(r.output) });
   }
+  if (signal?.aborted) return { ok: false, cached: false, key, runs };
   const outcome: CheckOutcome = { ok: runs.every(r => r.ok), cached: false, key, runs };
   try { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, JSON.stringify(outcome, null, 2)); } catch { /* cache is best effort */ }
   return outcome;

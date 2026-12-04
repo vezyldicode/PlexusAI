@@ -24,6 +24,10 @@ test('request migration preserves populated legacy tasks and sessions without ba
     ALTER TABLE projects DROP COLUMN archived;
     ALTER TABLE projects DROP COLUMN archived_status;
     ALTER TABLE tasks DROP COLUMN follows;
+    ALTER TABLE tasks DROP COLUMN intelligence;
+    ALTER TABLE tasks DROP COLUMN thoroughness;
+    ALTER TABLE tasks DROP COLUMN rating_reason;
+    ALTER TABLE tasks DROP COLUMN requested_provider;
     ALTER TABLE tasks DROP COLUMN skills;
     ALTER TABLE tasks DROP COLUMN context;
     ALTER TABLE chat_sessions DROP COLUMN request_id;
