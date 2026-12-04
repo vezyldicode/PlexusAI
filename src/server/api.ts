@@ -30,7 +30,7 @@ import { adoptIntoRequest } from './request-grouping.ts';
 import type { Run } from '../shared/types.ts';
 import { projectUsage } from './usage.ts';
 import { readLogTurns, turnMessages } from './runlog.ts';
-import { COORDINATOR_EFFORT, taskModelInfo } from './worker.ts';
+import { COORDINATOR_EFFORT, forceMerge, taskModelInfo, verifying } from './worker.ts';
 import { describeClaudeEvent } from './adapters/claude.ts';
 import { describeCodexEvent } from './adapters/codex.ts';
 import { cleanEfforts, modelCatalog } from './models.ts';
@@ -192,6 +192,7 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
     const tasks = listTasks(p.id);
     return {
       project: p, tasks, counts: countByStatus(p.id), acceptance: readAcceptance(p), waiting: orchestrator.waiting.get(p.id) ?? null, waits: Object.fromEntries([...orchestrator.waitReasons].filter(([, r]) => r.projectId === p.id).map(([id, { projectId: _p, ...r }]) => [id, r])), usage: projectUsage(p.id),
+      verifying: tasks.filter(t => verifying.has(t.id)).map(t => t.id),
       models: Object.fromEntries(tasks.map(t => [t.id, taskModelInfo(p, t)])),
     };
   });
@@ -502,6 +503,12 @@ export async function buildApi(token: string, hooks: { shutdown: () => Promise<v
   });
   app.post('/api/tasks/:id/cancel', async req => { orchestrator.cancelTask(id(req)); return getTask(id(req)); });
   app.post('/api/tasks/:id/retry', async req => { orchestrator.retryTask(id(req)); return getTask(id(req)); });
+  // Skip the checks (running, or their failures being fixed) and merge the agent's work as it is.
+  app.post('/api/tasks/:id/force-merge', async req => {
+    if (!getTask(id(req))) throw new Error('no such task');
+    if (!forceMerge(id(req))) throw new Error('the task is not running its checks any more');
+    return getTask(id(req));
+  });
   const agentMessage = async (req: FastifyRequest, continuation: boolean) => {
     const t = getTask(id(req));
     if (!t) throw new Error('no such task');

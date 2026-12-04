@@ -16,7 +16,9 @@ export interface LogLine { at: string; taskSeq: number; taskId: string; account:
 
 /** Set while work is ready but no account can take it (issue #5). */
 export interface Waiting { since: string; nextReset: string | null; tasks: number }
-export interface ProjectDetail { project: Project; tasks: Task[]; counts: Record<string, number>; acceptance: AcceptanceItemLike[]; waiting: Waiting | null; waits?: Record<string, WaitReason>; usage: ProjectUsage; models?: Record<string, TaskModelInfo> }
+export interface ProjectDetail { project: Project; tasks: Task[]; counts: Record<string, number>; acceptance: AcceptanceItemLike[]; waiting: Waiting | null; waits?: Record<string, WaitReason>; usage: ProjectUsage; models?: Record<string, TaskModelInfo>;
+  /** Tasks in Plexus's checks phase, which the user may skip and force-merge. */
+  verifying?: string[] }
 
 export function usePlexus(selectedId: string | null) {
   const [projects, setProjects] = useState<Project[]>([]);

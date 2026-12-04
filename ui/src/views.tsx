@@ -186,27 +186,50 @@ export function ActivityView({ logs, activity, detail, onOpen }: { logs: LogLine
 const MEMORY_FILES = ['goal.md', 'summary.md', 'brief.md', 'acceptance.md', 'decisions.md', 'directives.md', 'known-issues.md', 'planning-notes.md'];
 
 export function MemoryView({ project, onError }: { project: Project; onError: (e: string) => void }) {
-  const [files, setFiles] = useState<Record<string, string>>({});
+  const [files, setFiles] = useState<Record<string, string> | null>(null);
   const [cur, setCur] = useState('goal.md');
-  const [draft, setDraft] = useState('');
-  const [dirty, setDirty] = useState(false);
-  const load = () => api('GET', `/api/projects/${project.id}/memory`).then(f => { setFiles(f); if (!dirty) setDraft(f[cur] ?? ''); });
-  useEffect(() => { void load(); }, [project.id]);
-  useEffect(() => { setDraft(files[cur] ?? ''); setDirty(false); }, [cur]);
-  const save = () => api('PUT', `/api/projects/${project.id}/memory/${cur}`, { content: draft }).then(() => { setDirty(false); void load(); }).catch(e => onError(e.message));
+  const [draft, setDraft] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const content = files?.[cur] ?? '';
+  useEffect(() => {
+    api('GET', `/api/projects/${project.id}/memory`).then(setFiles).catch(e => onError(e.message));
+  }, [project.id, onError]);
+  const save = async () => {
+    if (draft === null) return;
+    setSaving(true);
+    try {
+      await api('PUT', `/api/projects/${project.id}/memory/${cur}`, { content: draft });
+      setFiles(previous => ({ ...previous, [cur]: draft }));
+      setDraft(null);
+    } catch (e) {
+      onError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
   return (
     <div className="memory">
       <div className="memfiles">
         {MEMORY_FILES.map(f => (
-          <button key={f} className={`nav-row ${cur === f ? 'active' : ''}`} onClick={() => setCur(f)}>
-            <span className="nav-text mono">{f}</span>{!files[f]?.trim() && <span className="nav-meta">empty</span>}
+          <button key={f} className={`nav-row ${cur === f ? 'active' : ''}`} onClick={() => { if (cur !== f) { setCur(f); setDraft(null); } }}>
+            <span className="nav-text mono">{f}</span>{files && !files[f]?.trim() && <span className="nav-meta">empty</span>}
           </button>
         ))}
         <p className="memnote">Shared memory every agent reads. Editing it steers Plexus, for example by adding a directive.</p>
       </div>
       <div className="memedit">
-        <textarea value={draft} onChange={e => { setDraft(e.target.value); setDirty(true); }} spellCheck={false} />
-        <div className="row"><button className="primary" disabled={!dirty} onClick={save}>Save</button><button onClick={() => { setDraft(files[cur] ?? ''); setDirty(false); }} disabled={!dirty}>Revert</button></div>
+        {draft === null ? <>
+          <div className="mempreview" key={cur}>
+            {files && (content.trim() ? <Markdown className="prose" text={content} /> : <p className="muted">This file is empty.</p>)}
+          </div>
+          <div className="row"><button disabled={!files || saving} onClick={() => setDraft(content)}>Edit</button></div>
+        </> : <>
+          <textarea aria-label={cur} value={draft} onChange={e => setDraft(e.target.value)} disabled={saving} spellCheck={false} />
+          <div className="row">
+            <button className="primary" disabled={saving || draft === content} onClick={save}>Save</button>
+            <button disabled={saving} onClick={() => setDraft(null)}>{draft === content ? 'Cancel' : 'Revert'}</button>
+          </div>
+        </>}
       </div>
     </div>
   );

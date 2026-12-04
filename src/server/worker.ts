@@ -17,7 +17,7 @@ import { finishRun, getTask, listRuns, setRunModel, shortId, startRun, updateTas
 import { addUsage } from './usage.ts';
 import { addWorktree, commitAll, diffStat, git } from './util/git.ts';
 import { baseRef, ensureBase, prepareProjectRepo } from './checkout.ts';
-import { postMessage, updateProject, writeHandoff } from './projects.ts';
+import { getMessage, postMessage, updateMessageMeta, updateProject, writeHandoff } from './projects.ts';
 import { appConfig } from './config.ts';
 import { addTiming } from './adapters/timing.ts';
 import { forkClaudeConversation } from './adapters/claude-fork.ts';
@@ -125,6 +125,24 @@ export interface AttemptOutcome {
 
 /** Abort controllers of running attempts, by task id (used by Stop / cancel). */
 export const running = new Map<string, AbortController>();
+
+/**
+ * Tasks in Plexus's checks phase (the checks running, or their failures being fixed): the user may skip the rest and
+ * merge the work as it is. `forced`: the ones the user did that for.
+ */
+export const verifying = new Set<string>();
+const forced = new Set<string>();
+
+/** The issue a force-merged task carries (also how the orchestrator knows to merge it without a review). */
+export const FORCED_ISSUE = 'Merged without passing checks (the user chose Skip & force merge)';
+
+/** Skip the checks and their fixes: stop the agent and merge everything it has, committed or not. */
+export function forceMerge(taskId: string): boolean {
+  if (!verifying.has(taskId)) return false;
+  forced.add(taskId);
+  running.get(taskId)?.abort();
+  return true;
+}
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || 'task';
 
@@ -363,30 +381,50 @@ ${note}`);
     // into the agent's (cached) conversation. A worktree state that passed is not checked again.
     let resultText = out.finalText;
     let checkIssue = '';
+    // The chat lines that tell the user the checks failed; their Skip & force merge button closes when this phase ends.
+    const notices: number[] = [];
     if (checks.length && !out.killedReason && out.sessionId) {
       const rounds = p.settings.verifyRounds;
-      for (let round = 1; ; round++) {
-        const r = readResult(wt, resultText);
-        if (!r || !['done', 'partial'].includes(r.status)) break;
-        await commitLeftovers(task, wt); // the checks verify what will be merged: the commits
-        const v = await withStep(p.id, task.id, 'Running checks', set => runChecks(wt, checks, appConfig().checkTimeoutMin * 60_000, ctl.signal, c => set(`Running checks: ${c}`)));
-        if (ctl.signal.aborted) { appendFileSync(logPath, '\n[plexus] checks: stopped\n'); break; }
-        const line = checksLine(v);
-        appendFileSync(logPath, `\n[plexus] checks: ${line}\n`);
-        bus.emitEvent('task.log', p.id, { id: task.id, seq: task.seq, account: account.id, kind: 'status', text: `checks: ${line}` }, false);
-        if (v.ok) break;
-        const failures = v.runs.filter(x => !x.ok);
-        if (round > rounds) { checkIssue = `Plexus's checks still fail after ${rounds} round(s) of fixes: ${failures.map(f => f.command).join(', ')}`; break; }
-        const before = out;
-        out = await run(buildChecksFailedPrompt(task, role, failures, round, rounds), before.sessionId, `[plexus] checks failed: sending the failures back
+      try {
+        for (let round = 1; ; round++) {
+          const r = readResult(wt, resultText);
+          if (!r || !['done', 'partial'].includes(r.status)) break;
+          if (!verifying.has(task.id)) { verifying.add(task.id); bus.emitEvent('task.verifying', p.id, { id: task.id, on: true }, false); }
+          await commitLeftovers(task, wt); // the checks verify what will be merged: the commits
+          const v = await withStep(p.id, task.id, 'Running checks', set => runChecks(wt, checks, appConfig().checkTimeoutMin * 60_000, ctl.signal, c => set(`Running checks: ${c}`)));
+          if (ctl.signal.aborted) { appendFileSync(logPath, `\n[plexus] checks: ${forced.has(task.id) ? 'skipped by the user (force merge)' : 'stopped'}\n`); break; }
+          const line = checksLine(v);
+          appendFileSync(logPath, `\n[plexus] checks: ${line}\n`);
+          bus.emitEvent('task.log', p.id, { id: task.id, seq: task.seq, account: account.id, kind: 'status', text: `checks: ${line}` }, false);
+          if (v.ok) break;
+          const failures = v.runs.filter(x => !x.ok);
+          const names = failures.map(f => f.command).join(', ');
+          if (round > rounds) {
+            checkIssue = `Plexus's checks still fail after ${rounds} round(s) of fixes: ${names}`;
+            postMessage(p.id, 'system', `${shortId(task)}: ${names} still fails after ${rounds} round(s) of fixes; the task is reported as partial.`, { taskId: task.id, level: 'attention' });
+            break;
+          }
+          notices.push(postMessage(p.id, 'system', `${shortId(task)}: ${names} failed (round ${round} of ${rounds}); the agent is fixing it.`,
+            { taskId: task.id, level: 'attention', checks: { open: true } }).id);
+          const before = out;
+          out = await run(buildChecksFailedPrompt(task, role, failures, round, rounds), before.sessionId, `[plexus] checks failed: sending the failures back
 `, undefined, { budget: false });
-        out.usage = addUsage(before.usage, out.usage);
-        out.timing = addTiming(before.timing, out.timing);
-        out.sessionId = out.sessionId ?? before.sessionId;
-        if (readResult(wt, out.finalText)) resultText = out.finalText;
-        if (out.killedReason || !['ok', 'warning'].includes(out.classification.state)) break;
+          out.usage = addUsage(before.usage, out.usage);
+          out.timing = addTiming(before.timing, out.timing);
+          out.sessionId = out.sessionId ?? before.sessionId;
+          if (readResult(wt, out.finalText)) resultText = out.finalText;
+          if (forced.has(task.id)) { appendFileSync(logPath, '\n[plexus] checks: skipped by the user (force merge)\n'); break; }
+          if (out.killedReason || !['ok', 'warning'].includes(out.classification.state)) break;
+        }
+      } finally {
+        if (verifying.delete(task.id)) bus.emitEvent('task.verifying', p.id, { id: task.id, on: false }, false);
+        for (const id of notices) {
+          const m = getMessage(id);
+          if (m) updateMessageMeta(id, { ...m.meta, checks: { open: false, forced: forced.has(task.id) } });
+        }
       }
     }
+    const forcedNow = forced.has(task.id);
     if (out.sessionId) updateTask(task.id, { cliSessionId: out.sessionId, cliAccountId: account.id, cliCtxTokens: out.usage?.lastCtx ?? 0, cliUsedAt: now(), cliForkCwd: null }, true);
     else if (task.cliForkCwd) updateTask(task.id, { cliForkCwd: null }, true);
     applyClassification(account.id, out.classification, out.quota);
@@ -395,12 +433,15 @@ ${note}`);
       result.issues = [...result.issues, checkIssue];
       if (result.status === 'done') result.status = 'partial';
     }
+    if (result && forcedNow) result.issues = [...result.issues, `${FORCED_ISSUE}: ${checks.join(', ')}`];
     const c = out.classification;
     const accountProblem = ['limited', 'transient', 'needs_login', 'blocked'].includes(c.state);
 
     let outcome: AttemptOutcome;
+    // Skip & force merge: the work goes on as a success, uncommitted edits included (committed below).
+    if (forcedNow && result) outcome = { outcome: 'success', result, classification: c, reason: 'merged without passing checks (force merge)' };
     // The signal too: the agent may have ended before the stop, while Plexus was checking its work.
-    if (out.killedReason === 'aborted' || ctl.signal.aborted) outcome = { outcome: 'interrupted', result: null, classification: c, reason: 'stopped by user' };
+    else if (out.killedReason === 'aborted' || ctl.signal.aborted) outcome = { outcome: 'interrupted', result: null, classification: c, reason: 'stopped by user' };
     else if (accountProblem && !result) outcome = { outcome: 'interrupted', result: null, classification: c, reason: `account ${account.id} ${c.state}: ${c.evidence.join('; ') || c.reason}` };
     else if (out.killedReason) outcome = { outcome: 'interrupted', result, classification: c, reason: out.killedReason === 'budget' ? 'context budget spent (compacted too often) and no checkpoint was possible' : `killed: ${out.killedReason}` };
     else if (!result) outcome = { outcome: 'interrupted', result: null, classification: c, reason: `no result produced (${c.reason}${out.finalText ? ': ' + out.finalText.slice(0, 300) : ''})` };
@@ -424,6 +465,7 @@ ${note}`);
     return { outcome: 'interrupted', result: null, classification: c, reason: `worker error: ${e?.message ?? e}` };
   } finally {
     running.delete(task.id);
+    forced.delete(task.id);
     runningByAccount.set(account.id, Math.max(0, (runningByAccount.get(account.id) ?? 1) - 1));
     bus.emitEvent('account.updated', null, getAccount(account.id), false);
   }

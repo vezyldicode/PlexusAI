@@ -2,8 +2,10 @@ import { Extension, InputRule, type Editor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import { TaskItem, TaskList } from '@tiptap/extension-list';
 import { Placeholder } from '@tiptap/extensions';
+import { Slice } from '@tiptap/pm/model';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
 import type { EditorView } from '@tiptap/pm/view';
-import { enterAction, FENCE } from './markdown-doc.ts';
+import { enterAction, FENCE, markdownToDoc } from './markdown-doc.ts';
 
 export interface EnterHooks { send: () => void }
 
@@ -37,6 +39,26 @@ function fenceToCodeBlock(editor: Editor, language: string) {
 }
 
 /**
+ * Shift+Enter outside lists and code: a new line is a new paragraph, so every start-of-line Markdown rule works on it.
+ * The line after a heading is a paragraph; at the start of a heading the empty line goes above it. An empty line in a
+ * quote leaves the quote, as an empty list item leaves its list.
+ */
+function newLine(editor: Editor) {
+  const { $from, empty } = editor.state.selection;
+  const block = $from.parent;
+  if (empty && block.type.name === 'paragraph' && !block.content.size && $from.depth > 1 && $from.node(-1).type.name === 'blockquote') {
+    editor.commands.lift('blockquote');
+    return;
+  }
+  if (empty && block.type.name === 'heading' && $from.parentOffset === 0 && block.content.size) {
+    editor.chain().insertContentAt($from.before(), { type: 'paragraph' }, { updateSelection: false }).scrollIntoView().run();
+    return;
+  }
+  editor.chain().splitBlock().scrollIntoView().run();
+  if (editor.state.selection.$from.parent.type.name === 'heading') editor.commands.setParagraph();
+}
+
+/**
  * Enter for the chat composer. Runs from the editor's handleKeyDown so it comes after the slash menu and before the
  * editor keymaps; returns true when it handled the key.
  */
@@ -47,7 +69,7 @@ export function handleEnter(editor: Editor, event: KeyboardEvent, hooks: EnterHo
   switch (action) {
     case 'editor': return false;
     case 'send': hooks.send(); return true;
-    case 'hardBreak': editor.commands.setHardBreak(); return true;
+    case 'newLine': newLine(editor); return true;
     // Next item, numbered on; an empty item leaves the list. A new task item starts unchecked.
     // splitListItem declines an empty item at the top level, so that one is lifted out of the list instead.
     case 'listItem':
@@ -76,6 +98,28 @@ const LinkKey = Extension.create({
   },
 });
 
+/**
+ * Pasted plain text is Markdown (the message is sent as Markdown): headings, lists, code and blank lines arrive as
+ * blocks instead of one paragraph per line. Inside a code block ProseMirror pastes the text as is before asking here.
+ */
+const MarkdownPaste = Extension.create({
+  name: 'composerMarkdownPaste',
+  addProseMirrorPlugins() {
+    return [new Plugin({
+      key: new PluginKey('composerMarkdownPaste'),
+      props: {
+        // A pasted line joins the line at the caret; a pasted heading, list, quote or code block stays a block of its own.
+        clipboardTextParser: (text, _$context, _plain, view) => {
+          const content = view.state.schema.nodeFromJSON(markdownToDoc(text.replace(/\r\n?/g, '\n'))).content;
+          const open = Slice.maxOpen(content);
+          const line = (node: typeof content.firstChild) => node?.type.name === 'paragraph';
+          return new Slice(content, line(content.firstChild) ? open.openStart : 0, line(content.lastChild) ? open.openEnd : 0);
+        },
+      },
+    })];
+  },
+});
+
 /** "- [ ] " and "- [x] ": the "- " already made a bullet item, so "[ ] " turns that item into a task item. */
 const TaskFromBullet = Extension.create({
   name: 'composerTaskFromBullet',
@@ -101,6 +145,7 @@ export const composerExtensions = (placeholder: () => string) => [
   }),
   TaskList,
   TaskItem.configure({ nested: true }),
+  MarkdownPaste,
   TaskFromBullet,
   LinkKey,
   Placeholder.configure({ placeholder: () => placeholder() }),

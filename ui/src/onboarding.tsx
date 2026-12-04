@@ -181,7 +181,7 @@ export function Onboarding({ accounts, reloadAccounts, onDone, onError }: {
             {confirmSkip ? (
               <div className="skip-warn" role="alert">
                 <p>{acctOk
-                  ? 'Plexus cannot start a project without Git. You can run setup again from Settings → Advanced'
+                  ? 'Plexus cannot start a project without Git. You can run setup again from Settings → System'
                   : 'Plexus can’t start any task until one account is signed in. You can add one later in Settings → Accounts'}</p>
                 <div className="step-actions">
                   <button onClick={() => onDone(true)}>Skip for now</button>

@@ -20,7 +20,7 @@ import { changedLines, deleteBranchIfMerged, git, hasCommitsAhead, pruneTaskBran
 import { baseRef, commitsSince, conflictNotice, FOLDER_SYNC_BRANCH, mergeIntoBase, onFolderConflict, prepareProjectRepo, type MergeOutcome, type SyncResult } from './checkout.ts';
 import { CONTEXT_DIR } from './context.ts';
 import { branchFiles, inferFollows, mergeHistory } from './follows.ts';
-import { laneLimits, running, runAttempt, writesCode, type AttemptOutcome } from './worker.ts';
+import { FORCED_ISSUE, laneLimits, running, runAttempt, writesCode, type AttemptOutcome } from './worker.ts';
 import { ignoredPolicy, syncIgnoredBack, untrackIgnored } from './worktree-setup.ts';
 import { appConfig } from './config.ts';
 import { attachmentNote, copyTaskAttachments, validateTaskAttachments } from './attachments.ts';
@@ -1038,9 +1038,11 @@ export class Orchestrator {
   private async needsReview(p: Project, t: Task): Promise<boolean> {
     const policy = p.settings.reviewEnabled === false ? 'never' : p.settings.reviewPolicy;
     if (policy === 'never' || ['qa', 'architect', 'solo', 'integrate'].includes(t.kind)) return false;
+    const r = getTask(t.id)!.result;
+    // The user chose to merge it as it is (Skip & force merge): a review would only hold it back.
+    if (r?.issues.some(i => i.startsWith(FORCED_ISSUE))) return false;
     if (policy === 'always') return true;
     if (t.kind === 'fix') return false;
-    const r = getTask(t.id)!.result;
     if (r && (r.status === 'partial' || r.issues.length)) return true;
     return !!t.branch && await changedLines(p.path, baseRef(p), t.branch) >= p.settings.reviewMinLines;
   }

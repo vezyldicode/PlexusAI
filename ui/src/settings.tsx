@@ -1,5 +1,5 @@
-// Settings dialog. Workspace: accounts, roles and skills. Project: how the open project (or every new one) is built.
-// Engine: quota checks, scheduler, context sizes, coordinator chat. Edits that can be changed back save on their own;
+// Settings dialog. Projects: how the open project (or every new one) is built, and archived projects. Team: accounts, roles,
+// models, skills. Tuning: quota checks, scheduler, context sizes, coordinator chat. App: appearance and system. Edits that can be changed back save on their own;
 // only things that cannot be undone (remove, delete, reset) ask first. Right-click a tab to reset all of it.
 import { useEffect, useRef, useState } from 'react';
 import { Archive, Blocks, Brain, Check, ChevronDown, FolderCog, Gauge, GripVertical, Layers, MessagesSquare, Palette, Plus, RotateCcw, Timer, UserCog, Users, Wrench, X } from 'lucide-react';
@@ -9,6 +9,7 @@ import { ContextMenu, Dot, Ic, Meter, type MenuItem } from './ui.tsx';
 import { effortsFor, modelOptions, useModels } from './models.tsx';
 import { effortKey, modelKey, type AppConfig } from '../../src/shared/config.ts';
 import { accountItems } from './components/Sidebar.tsx';
+import { moveAccount } from './account-order.ts';
 import { ChoiceList } from './components/ChoiceList.tsx';
 import { EffortSlider } from './components/EffortSlider.tsx';
 import { effortNotches } from './components/picker-logic.ts';
@@ -19,27 +20,29 @@ import { EngineSettings, ProjectSettingsPanel, TooltipLayer, engineKeys, resetPr
 export type SettingsTab = 'accounts' | 'roles' | 'skills' | 'archived' | 'appearance' | 'project' | EngineTab;
 type TabDef = { id: SettingsTab; label: string; icon: typeof Users; tip: string };
 const SECTIONS: { title: string; tabs: TabDef[] }[] = [
-  { title: 'Workspace', tabs: [
+  { title: 'Projects', tabs: [
+    { id: 'project', label: 'Pipeline', icon: FolderCog, tip: 'How a project is built, reviewed and spread over accounts, and whether Plexus commits to your branches' },
+    { id: 'archived', label: 'Archived', icon: Archive, tip: 'Projects hidden from the sidebar' },
+  ] },
+  { title: 'Team', tabs: [
     { id: 'accounts', label: 'Accounts', icon: Users, tip: 'Claude and Codex accounts, their quota and how many tasks each runs' },
     { id: 'roles', label: 'Roles', icon: UserCog, tip: 'What each kind of agent does, and the model it runs on' },
-    { id: 'skills', label: 'Skills', icon: Blocks, tip: 'Instruction folders copied into the workspace of the roles that use them' },
-    { id: 'archived', label: 'Archived', icon: Archive, tip: 'Projects hidden from the sidebar' },
-    { id: 'appearance', label: 'Appearance', icon: Palette, tip: 'Theme and message background, on this device' },
-  ] },
-  { title: 'Project', tabs: [
-    { id: 'project', label: 'Pipeline', icon: FolderCog, tip: 'How a project is built, reviewed and spread over accounts' },
-  ] },
-  { title: 'Engine', tabs: [
     { id: 'models', label: 'Models', icon: Brain, tip: 'Which model and effort each task rating means on Claude and Codex' },
-    { id: 'quota', label: 'Quota', icon: Gauge, tip: 'Usage checks and when an account rests' },
-    { id: 'scheduler', label: 'Scheduler', icon: Timer, tip: 'When tasks start and how long a silent agent may run' },
+    { id: 'skills', label: 'Skills', icon: Blocks, tip: 'Instruction folders copied into the workspace of the roles that use them' },
+  ] },
+  { title: 'Tuning', tabs: [
+    { id: 'quota', label: 'Quota', icon: Gauge, tip: 'Usage checks, when an account rests and how long runs pick an account' },
+    { id: 'scheduler', label: 'Scheduler', icon: Timer, tip: 'When tasks start, how long a silent agent may run, and checks and merges' },
     { id: 'context', label: 'Context', icon: Layers, tip: 'How much each agent reads, which decides most of the token use' },
-    { id: 'coordinator', label: 'Coordinator', icon: MessagesSquare, tip: 'What the coordinator reads on each chat turn' },
-    { id: 'advanced', label: 'Advanced', icon: Wrench, tip: 'CLI paths, the fallback probe model and the commit author' },
+    { id: 'coordinator', label: 'Coordinator', icon: MessagesSquare, tip: 'What the coordinator reads on each chat turn, and how work moves to an agent' },
+  ] },
+  { title: 'App', tabs: [
+    { id: 'appearance', label: 'Appearance', icon: Palette, tip: 'Theme and message background, on this device' },
+    { id: 'system', label: 'System', icon: Wrench, tip: 'CLI paths, the fallback probe model and the model list cache' },
   ] },
 ];
 const ALL_TABS = SECTIONS.flatMap(s => s.tabs);
-const ENGINE_TABS: SettingsTab[] = ['models', 'quota', 'scheduler', 'context', 'coordinator', 'advanced'];
+const ENGINE_TABS: SettingsTab[] = ['models', 'quota', 'scheduler', 'context', 'coordinator', 'system'];
 
 export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, projects, reloadProjects, onError, project, reloadProject, onRunSetup }: {
   tab: SettingsTab; onTab: (t: SettingsTab) => void; onClose: () => void; accounts: Account[]; reloadAccounts: () => void; onError: (e: string) => void;
@@ -56,9 +59,9 @@ export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, 
   const resetItems = (t: TabDef): MenuItem[] => {
     const item = (label: string, onSelect: () => void, disabled = false): MenuItem => ({ label, icon: RotateCcw, onSelect, disabled });
     switch (t.id) {
-      case 'accounts': return [item('Reset parallel tasks and priority', () => {
-        if (!confirm('Set every account back to 1 task at a time and priority 10?')) return;
-        void Promise.all(accounts.map(a => api('PATCH', `/api/accounts/${a.id}`, { maxConcurrency: 1, priority: 10 }))).then(reloadAccounts).catch(e => onError(e.message));
+      case 'accounts': return [item('Reset parallel tasks', () => {
+        if (!confirm('Set every account back to 1 task at a time?')) return;
+        void Promise.all(accounts.map(a => api('PATCH', `/api/accounts/${a.id}`, { maxConcurrency: 1 }))).then(reloadAccounts).catch(e => onError(e.message));
       }, !accounts.length)];
       case 'roles': return [item('Reset built-in roles to default', () => {
         if (!confirm('Reset every built-in role (instructions, models, limits) to its default? Roles you created are kept.')) return;
@@ -70,6 +73,8 @@ export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, 
       case 'project': return [
         item(project ? `Reset ${project.name} to new-project defaults` : 'Reset the open project', () => resetProjectTab('project', project, store, reloadProject, onError), !project),
         item('Reset new-project defaults', () => resetProjectTab('defaults', project, store, reloadProject, onError)),
+        item(store.view && 'autoCommit' in store.view.overrides ? 'Reset Commit to my branches' : 'Commit to my branches is at its default', () => store.resetKeys(['autoCommit']),
+          !store.view || !('autoCommit' in store.view.overrides)),
       ];
       default: {
         const keys = engineKeys(t.id as EngineTab);
@@ -114,7 +119,7 @@ export function SettingsDialog({ tab, onTab, onClose, accounts, reloadAccounts, 
             {tab === 'appearance' && <AppearanceSettings />}
             {tab === 'project' && <ProjectSettingsPanel project={project} reloadProject={reloadProject} store={store} scope={scope} onScope={setScope} onError={onError} />}
             {ENGINE_TABS.includes(tab) && <EngineSettings tab={tab as EngineTab} title={cur.label} store={store} />}
-            {tab === 'advanced' && onRunSetup && (
+            {tab === 'system' && onRunSetup && (
               <section className="setup-again">
                 <h2>First-run setup</h2>
                 <p className="lead">Check Git, the coding CLIs and the signed-in accounts again, one step at a time</p>
@@ -241,6 +246,23 @@ function AccountsSettings({ accounts, reload, onError }: { accounts: Account[]; 
   const [menu, setMenu] = useState<{ x: number; y: number; a: Account } | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [drag, setDrag] = useState<{ id: string; over: string | null } | null>(null);
+  const [reordering, setReordering] = useState(false);
+  const ids = accounts.map(a => a.id);
+  const dragIndex = drag ? ids.indexOf(drag.id) : -1;
+  const reorder = async (from: number, to: number) => {
+    const order = moveAccount(ids, from, to);
+    if (reordering || order === ids) return;
+    setReordering(true);
+    try {
+      const results = await Promise.allSettled(order.map((aid, i) => api('PATCH', `/api/accounts/${aid}`, { priority: i + 1 })));
+      const failure = results.find(r => r.status === 'rejected');
+      if (failure) onError(failure.reason.message);
+      await reload();
+    } finally {
+      setReordering(false);
+    }
+  };
   const [saved, setSaved] = useState<SaveState>('idle');
   const debounce = useDebouncer();
 
@@ -267,7 +289,7 @@ function AccountsSettings({ accounts, reload, onError }: { accounts: Account[]; 
   return (
     <section>
       <div className="settings-head"><h2>Accounts</h2><SaveMark s={saved} /></div>
-      <p className="lead">Each account has its own folder, so several Claude or Codex accounts can run on this machine. Plexus spreads work across them and hands tasks over when one runs out of quota. Right-click an account to rename, sign in, refresh or remove it.</p>
+      <p className="lead">Plexus uses accounts higher in the list first when choosing by priority. Drag a handle or focus a row and press Alt + ↑ or ↓ to reorder. Right-click an account to rename, sign in, refresh or remove it.</p>
       <div className="toolbar">
         <select value={provider} onChange={e => setProvider(e.target.value as Provider)} aria-label="Provider"><option value="claude">Claude (Claude Code)</option><option value="codex">ChatGPT (Codex CLI)</option><option value="mock">Mock (testing)</option></select>
         <input placeholder="Label" value={lbl} onChange={e => setLbl(e.target.value)} />
@@ -277,18 +299,30 @@ function AccountsSettings({ accounts, reload, onError }: { accounts: Account[]; 
       {msg && <div className="banner info" role="status" onClick={() => setMsg('')}>{msg}</div>}
       <div className="table-wrap">
         <table className="table accounts">
-          <thead><tr><th>Account</th><th>State</th><th className="c-meter"><span data-tip="Usage of the 5-hour window">5h</span></th><th className="c-meter"><span data-tip="Usage of the weekly window">Week</span></th>
-            <th className="r"><span data-tip="Most tasks this account runs at the same time">Parallel</span></th>
-            <th className="r"><span data-tip="Lower runs first when accounts are otherwise equal, and decides the order when a project picks accounts by priority">Priority</span></th></tr></thead>
+          <thead><tr><th aria-label="Reorder" /><th>Account</th><th>State</th><th className="c-meter"><span data-tip="Usage of the 5-hour window">5h</span></th><th className="c-meter"><span data-tip="Usage of the weekly window">Week</span></th>
+            <th className="r"><span data-tip="Most tasks this account runs at the same time">Parallel</span></th></tr></thead>
           <tbody>
-            {accounts.map(a => (
+            {accounts.map((a, i) => (
               <tr key={a.id} tabIndex={0} className={`${menu?.a.id === a.id ? 'menu-open' : ''} ${busy === a.id ? 'busy' : ''}`}
+                data-drop={drag?.over === a.id && dragIndex >= 0 && dragIndex !== i ? (dragIndex < i ? 'after' : 'before') : undefined}
+                onDragOver={e => {
+                  if (!drag) return;
+                  e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+                  if (drag.over !== a.id) setDrag({ ...drag, over: a.id });
+                }}
+                onDrop={e => { if (drag) { e.preventDefault(); setDrag(null); void reorder(dragIndex, i); } }}
                 onContextMenu={e => { if ((e.target as HTMLElement).closest('input')) return; e.preventDefault(); openMenu(a, e.clientX, e.clientY); }}
                 onKeyDown={e => {
                   if (e.target !== e.currentTarget) return;
+                  if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+                    e.preventDefault(); void reorder(i, i + (e.key === 'ArrowUp' ? -1 : 1));
+                  }
                   if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) { e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); openMenu(a, r.left + 16, r.bottom); }
                   if (e.key === 'F2') setRenaming(a.id);
                 }}>
+                <td><span className="pref-grip" draggable={!reordering} title="Drag to reorder"
+                  onDragStart={e => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', a.id); setDrag({ id: a.id, over: null }); }}
+                  onDragEnd={() => setDrag(null)}><Ic i={GripVertical} /></span></td>
                 <td className="c-name">
                   {renaming === a.id
                     ? <input className="cell-input" autoFocus defaultValue={a.label} aria-label="Account name" onFocus={e => e.currentTarget.select()} onBlur={e => rename(a, e.currentTarget.value)}
@@ -304,7 +338,6 @@ function AccountsSettings({ accounts, reload, onError }: { accounts: Account[]; 
                 <td className="c-meter"><Meter w={a.quota?.primary} name="5h" /></td>
                 <td className="c-meter"><Meter w={a.quota?.secondary} name="Week" /></td>
                 <td className="r"><NumField value={a.maxConcurrency} min={1} max={8} label="Parallel tasks" onValue={n => patch(a, { maxConcurrency: n })} /></td>
-                <td className="r"><NumField value={a.priority} min={-100} max={100} label="Priority" onValue={n => patch(a, { priority: n })} /></td>
               </tr>
             ))}
           </tbody>
@@ -456,6 +489,59 @@ function PreferenceList({ role, set, config }: { role: Role; set: (p: Partial<Ro
 
 const ROLE_NAME = /^[a-z0-9][a-z0-9-]*$/;
 
+function AutoTextarea({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight + 2, 480)}px`;
+  }, [value]);
+  return <textarea ref={ref} className="instructions" value={value} onChange={e => onChange(e.target.value)} spellCheck={false} />;
+}
+
+function SkillAdder({ available, onPick }: { available: Skill[]; onPick: (name: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const [idx, setIdx] = useState(0);
+  const box = useRef<HTMLDivElement>(null);
+  const needle = q.trim().toLowerCase();
+  const list = available.filter(s => !needle || s.name.toLowerCase().includes(needle) || s.description.toLowerCase().includes(needle));
+  useEffect(() => {
+    if (!open) return;
+    const down = (e: MouseEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener('mousedown', down);
+    return () => document.removeEventListener('mousedown', down);
+  }, [open]);
+  const close = () => { setOpen(false); setQ(''); setIdx(0); };
+  const pick = (s: Skill) => { onPick(s.name); close(); };
+  return (
+    <div className="skill-adder" ref={box}>
+      <button className="ghost" aria-haspopup="listbox" aria-expanded={open} onClick={() => (open ? close() : setOpen(true))}><Ic i={Plus} />Add skill</button>
+      {open && (
+        <div className="skill-pop menu">
+          <input autoFocus placeholder="Search" aria-label="Search skills" value={q}
+            onChange={e => { setQ(e.target.value); setIdx(0); }}
+            onKeyDown={e => {
+              if (e.key === 'ArrowDown') { e.preventDefault(); setIdx(i => Math.min(i + 1, list.length - 1)); }
+              else if (e.key === 'ArrowUp') { e.preventDefault(); setIdx(i => Math.max(i - 1, 0)); }
+              else if (e.key === 'Enter') { e.preventDefault(); if (list[idx]) pick(list[idx]); }
+              else if (e.key === 'Escape') { e.stopPropagation(); close(); }
+            }} />
+          <div role="listbox" aria-label="Skills">
+            {list.map((s, i) => (
+              <button key={s.name} role="option" aria-selected={i === idx} className={i === idx ? 'sel' : ''} onMouseEnter={() => setIdx(i)} onClick={() => pick(s)}>
+                <span><span>{s.name}</span>{!s.enabled && <span className="sub"> disabled</span>}<span className="sub skill-desc">{s.description}</span></span>
+              </button>
+            ))}
+            {!list.length && <div className="sub skill-none">No matching skills</div>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function RolesSettings({ onError, config }: { onError: (e: string) => void; config: AppConfig | null }) {
   const [roles, setRoles] = useState<Role[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
@@ -504,7 +590,7 @@ function RolesSettings({ onError, config }: { onError: (e: string) => void; conf
       <div className="roles-list" role="listbox" aria-label="Roles">
         {roles.map(r => (
           <button key={r.name} role="option" aria-selected={cur?.name === r.name} className={`list-row ${cur?.name === r.name ? 'active' : ''}`} onClick={() => select(r)}>
-            <div>{r.name}</div><div className="sub">{r.description}</div>
+            <div className="role-name">{r.name}{r.skills.length > 0 && <span className="count-badge" title={`${r.skills.length} skills`}>{r.skills.length}</span>}</div><div className="sub">{r.description}</div>
           </button>
         ))}
         {naming
@@ -515,9 +601,12 @@ function RolesSettings({ onError, config }: { onError: (e: string) => void; conf
       {cur && (
         <div className="editor">
           <div className="settings-head"><h2>{cur.name}</h2><SaveMark s={saved} /></div>
+          <h3 className="role-sec first">General</h3>
           <label>Description<input value={cur.description} onChange={e => set({ description: e.target.value })} /></label>
+          <label className="check"><input type="checkbox" checked={cur.writesCode} onChange={e => set({ writesCode: e.target.checked })} />Writes code (gets its own branch, changes are merged)</label>
 
-          <div className="lbl">Preferred AI<span className="field-note">Best first. Drag to reorder, click to set model and effort</span></div>
+          <h3 className="role-sec">AI</h3>
+          <div className="lbl first">Preferred AI<span className="field-note">Best first. Drag to reorder, click to set model and effort</span></div>
           <PreferenceList role={cur} set={set} config={config} />
           <label className="check"><input type="checkbox" checked={cur.onlyListed} disabled={!cur.providers.length} onChange={e => set({ onlyListed: e.target.checked })} />Only use these providers</label>
           <div className="sub pref-note">
@@ -526,21 +615,32 @@ function RolesSettings({ onError, config }: { onError: (e: string) => void; conf
               : 'When every listed provider is out of quota, any other account takes over'}
           </div>
 
+          <h3 className="role-sec">Limits</h3>
           <div className="role-grid">
             <label><span data-tip="Most tasks of this role running at the same time in one project. 0 leaves only the project's own limit">Running at once</span><span className="field-note">Per project, 0 means no limit</span>
               <NumField className="" value={cur.maxParallel} min={0} max={20} onValue={n => set({ maxParallel: n })} /></label>
             <label><span data-tip="A run of this role is stopped after this long. It also sets the silence timeout, within the bounds under Scheduler">Max runtime</span><span className="field-note">Minutes</span>
               <NumField className="" value={cur.maxRuntimeMin} min={1} max={1440} onValue={n => set({ maxRuntimeMin: n })} /></label>
           </div>
-          <label className="check"><input type="checkbox" checked={cur.writesCode} onChange={e => set({ writesCode: e.target.checked })} />Writes code (gets its own branch, changes are merged)</label>
 
-          <div className="lbl">Skills</div>
-          <div className="skill-checks">
-            {skills.map(s => <label key={s.name} className="check"><input type="checkbox" checked={cur.skills.includes(s.name)} onChange={e => set({ skills: e.target.checked ? [...cur.skills, s.name] : cur.skills.filter(x => x !== s.name) })} />{s.name}{!s.enabled && <span className="sub">disabled</span>}</label>)}
-            {!skills.length && <div className="sub">No skills installed</div>}
+          <h3 className="role-sec">Skills &amp; Instructions</h3>
+          <div className="lbl first">Skills ({cur.skills.length})</div>
+          <div className="skill-chips">
+            {cur.skills.map(n => {
+              const s = skills.find(x => x.name === n);
+              return (
+                <span key={n} className="chip" title={s?.description || undefined}>
+                  {n}{s && !s.enabled && <span className="sub">disabled</span>}
+                  <button className="chip-x" aria-label={`Remove ${n}`} onClick={() => set({ skills: cur.skills.filter(x => x !== n) })}><Ic i={X} /></button>
+                </span>
+              );
+            })}
+            {!cur.skills.length && skills.length > 0 && <span className="sub">No skills</span>}
+            {skills.length > 0 && <SkillAdder available={skills.filter(s => !cur.skills.includes(s.name))} onPick={n => set({ skills: [...cur.skills, n] })} />}
           </div>
+          {!skills.length && <div className="sub">No skills installed. Add them in the Skills tab</div>}
 
-          <label>Instructions<textarea className="tall" value={cur.instructions} onChange={e => set({ instructions: e.target.value })} spellCheck={false} /></label>
+          <label className="instr-label">Instructions<AutoTextarea value={cur.instructions} onChange={v => set({ instructions: v })} /></label>
           <div className="row">
             <button onClick={() => confirm(`Reset ${cur.name} to its default? Your changes to this role are lost.`) && api<Role>('POST', `/api/roles/${cur.name}/reset`).then(r => { pending.current = null; setCur(r); setSaved('saved'); void load(); }).catch(e => onError(e.message))}>Reset to default</button>
             <span className="spacer" />

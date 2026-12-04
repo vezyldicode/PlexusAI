@@ -400,6 +400,13 @@ function Elapsed({ since }: { since: number }) {
   return <span className="num">{s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`}</span>;
 }
 
+/** Skip Plexus's checks (running, or their failures being fixed) and merge the agent's work as it is. */
+function ForceMergeButton({ taskId, onError }: { taskId: string; onError: (e: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  const go = () => { setBusy(true); api('POST', `/api/tasks/${taskId}/force-merge`).catch(e => { setBusy(false); onError(e.message); }); };
+  return <button className="force-merge" disabled={busy} title="Stop the checks and the agent's fixes, and merge everything it has now" onClick={go}>{busy ? 'Merging…' : 'Skip & force merge'}</button>;
+}
+
 function CoordinatorChat({ project, accounts, sessionId, messages, s, tasks, thinking, live, onActivate, onError, reload }: { project: Project; accounts: Account[]; sessionId: string | null; messages: ChatMessage[]; s: Plexus; tasks: Task[]; thinking: string | null; live: LiveActivity | null; onActivate: (id: string) => void; onError: (e: string) => void; reload: () => void }) {
   const [text, setText] = useDraft(sessionId);
   const box = useRef<ComposerBox>(null);
@@ -476,6 +483,12 @@ function CoordinatorChat({ project, accounts, sessionId, messages, s, tasks, thi
               })()}
               {m.author === 'coordinator' || m.author === 'agent' || m.author === 'user' ? <Markdown className="msg-text" text={m.text} /> : <div className="msg-text">{m.text}</div>}
               {m.author === 'user' && <MessageAttachments message={m} />}
+              {(() => {
+                const ck = m.meta?.checks as { open?: boolean; forced?: boolean } | undefined;
+                if (!ck) return null;
+                if (ck.forced) return <div className="msg-meta">Skipped: merged as it is</div>;
+                return ck.open && s.detail?.verifying?.includes(m.meta!.taskId as string) ? <div className="row"><ForceMergeButton taskId={m.meta!.taskId as string} onError={onError} /></div> : null;
+              })()}
               {Array.isArray(m.meta?.applied) && (m.meta!.applied as string[]).length > 0 && <div className="msg-applied">Applied: {(m.meta!.applied as string[]).join(', ')}</div>}
               {prop && (
                 <div className="proposal">
@@ -895,6 +908,7 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
             <div className="typing live"><span /><span /><span /></div>
             <span className="task-now-text">{activityText(s.steps[task.id]?.text, s.lastLine[task.id])}</span>
             <Elapsed since={s.steps[task.id]?.since ?? (lastRun && !lastRun.endedAt ? Date.parse(lastRun.startedAt) : seenRunning(task.id))} />
+            {s.detail?.verifying?.includes(task.id) && <ForceMergeButton taskId={task.id} onError={onError} />}
           </div>
         )}
         <JumpToEnd follow={follow} />

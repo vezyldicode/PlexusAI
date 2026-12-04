@@ -9,6 +9,7 @@ import { ActivityView, MemoryView, ProjectHeader, ReportView, StatusView, TasksV
 import { EditProjectDialog, NewProjectDialog } from './pages.tsx';
 import type { Project } from './types.ts';
 import { SettingsDialog, type SettingsTab } from './settings.tsx';
+import { settingsTabMemory } from './settings-tab.ts';
 import { Empty, Ic } from './ui.tsx';
 import { Resizer, clamp, useMedia, useStored } from './layout.tsx';
 import { Boot, Onboarding } from './onboarding.tsx';
@@ -35,6 +36,8 @@ export default function App() {
   // The project in the Edit project dialog, by id so a reload of the list keeps it current.
   const [editing, setEditing] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsTab | null>(null);
+  /** The tab last used in Settings this session; the Settings button reopens it. */
+  const tabMemory = useRef(settingsTabMemory<SettingsTab>(has => (has ? 'project' : 'accounts')));
   const [tabs, setTabs] = useState<string[]>([]);
   const [active, setActive] = useState<string>(COORDINATOR);
 
@@ -120,7 +123,7 @@ export default function App() {
     projects: visibleProjects, accounts: s.accounts, connected: s.connected, selected,
     onCollapse: collapse, onExpand: expand,
     onProject: (id: string) => { setSelected(id); setTinyOpen(false); }, onNew: () => setShowNew(true), onEdit: (pr: Project) => { setEditing(pr.id); setTinyOpen(false); },
-    onSettings: (t?: SettingsTab) => { setSettings(t ?? 'accounts'); setTinyOpen(false); },
+    onSettings: (t?: SettingsTab) => { setSettings(tabMemory.current.open(t, !!selected)); setTinyOpen(false); },
     reloadProjects: s.loadProjects, reloadAccounts: s.loadAccounts, onError: s.setError,
   };
   const lw = clamp(leftW, LEFT.min, LEFT.max);
@@ -149,7 +152,7 @@ export default function App() {
               {view === 'network' && <NetworkView detail={d} requests={s.requests} sessions={s.sessions} onSession={s.setSessionId} createSession={s.createSession} accounts={s.accounts} lastLine={s.lastLine} thinking={Object.values(s.thinking)[0] ?? null} active={active} onOpen={open} onError={s.setError} reload={s.loadDetail} />}
               {view === 'tasks' && <TasksView detail={d} active={active} onOpen={open} onError={s.setError} reload={s.loadDetail} />}
               {view === 'activity' && <ActivityView logs={s.logs} activity={s.activity} detail={d} onOpen={open} />}
-              {view === 'memory' && <MemoryView project={d.project} onError={s.setError} />}
+              {view === 'memory' && <MemoryView key={d.project.id} project={d.project} onError={s.setError} />}
               {view === 'report' && <ReportView project={d.project} />}
               {view === 'status' && <StatusView detail={d} onOpen={open} />}
             </div>
@@ -171,7 +174,7 @@ export default function App() {
       )}
       {showNew && <NewProjectDialog onClose={() => setShowNew(false)} onCreated={id => { setShowNew(false); setSelected(id); s.loadProjects(); }} onError={s.setError} />}
       {editingProject && <EditProjectDialog project={editingProject} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); void s.loadProjects(); s.loadDetail(); }} onError={s.setError} />}
-      {settings && <SettingsDialog tab={settings} onTab={setSettings} onClose={() => setSettings(null)} accounts={s.accounts} reloadAccounts={s.loadAccounts} projects={s.projects} reloadProjects={s.loadProjects} onError={s.setError}
+      {settings && <SettingsDialog tab={settings} onTab={t => setSettings(tabMemory.current.select(t))} onClose={() => setSettings(null)} accounts={s.accounts} reloadAccounts={s.loadAccounts} projects={s.projects} reloadProjects={s.loadProjects} onError={s.setError}
         project={d?.project ?? null} reloadProject={() => { s.loadDetail(); void s.loadProjects(); }} onRunSetup={() => { setSettings(null); setShowSetup(true); }} />}
       {showSetup && <Onboarding accounts={s.accounts} reloadAccounts={s.loadAccounts} onDone={finishSetup} onError={s.setError} />}
       {!bootGone && <Boot leaving={booted} />}

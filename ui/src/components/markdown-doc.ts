@@ -34,7 +34,8 @@ function inline(tokens: Token[] | undefined, marks: Mark[] = []): DocNode[] {
       case 'codespan': out.push(...text(unescapeCode((t as Tokens.Codespan).text), [...marks, { type: 'code' }])); break;
       case 'br': out.push({ type: 'hardBreak' }); break;
       case 'text': (t as Tokens.Text).tokens?.length ? out.push(...inline((t as Tokens.Text).tokens, marks)) : out.push(...text((t as Tokens.Text).text, marks)); break;
-      case 'escape': out.push(...text((t as Tokens.Escape).text, marks)); break;
+      // An escape keeps its backslash: the serializer does not escape, so "\*" must stay "\*" to come back the same.
+      case 'escape': out.push(...text(t.raw, marks)); break;
       default: out.push(...text(t.raw, marks));
     }
   }
@@ -44,26 +45,50 @@ function inline(tokens: Token[] | undefined, marks: Mark[] = []): DocNode[] {
 // marked HTML-escapes code span text; the editor wants the characters.
 const unescapeCode = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
 
-const paragraph = (tokens: Token[] | undefined): DocNode => {
-  const content = inline(tokens);
-  return content.length ? { type: 'paragraph', content } : { type: 'paragraph' };
+/**
+ * A Markdown paragraph as editor lines. In the editor every line is its own paragraph (Shift+Enter splits the block,
+ * so "# ", "> ", "- " and ``` work on any line); a line break inside a Markdown paragraph is therefore a new paragraph.
+ */
+const paragraph = (tokens: Token[] | undefined): DocNode[] => {
+  const lines: DocNode[][] = [[]];
+  for (const node of inline(tokens)) {
+    if (node.type === 'hardBreak') lines.push([]);
+    else lines[lines.length - 1].push(node);
+  }
+  return lines.map(content => (content.length ? { type: 'paragraph', content } : { type: 'paragraph' }));
 };
 
+const newlines = (s: string) => s.match(/\n/g)?.length ?? 0;
+const trailingNewlines = (s: string) => s.match(/\n*$/)![0].length;
+
+function block(t: Token): DocNode[] {
+  switch (t.type) {
+    case 'paragraph': return paragraph((t as Tokens.Paragraph).tokens);
+    // A list item's loose text arrives as a block-level text token.
+    case 'text': return paragraph((t as Tokens.Text).tokens ?? [{ type: 'text', raw: t.raw, text: (t as Tokens.Text).text } as Tokens.Text]);
+    case 'heading': { const h = t as Tokens.Heading; return [{ type: 'heading', attrs: { level: h.depth }, content: inline(h.tokens) }]; }
+    case 'code': { const c = t as Tokens.Code; return [{ type: 'codeBlock', attrs: { language: c.lang || null }, ...(c.text ? { content: [{ type: 'text', text: c.text }] } : {}) }]; }
+    case 'blockquote': return [{ type: 'blockquote', content: orEmpty(blocks((t as Tokens.Blockquote).tokens)) }];
+    case 'hr': return [{ type: 'horizontalRule' }];
+    case 'list': return [list(t as Tokens.List)];
+    default: return paragraph([{ type: 'text', raw: t.raw.replace(/\n+$/, ''), text: t.raw.replace(/\n+$/, '') } as Tokens.Text]);
+  }
+}
+
+/** Blocks, with the blank lines the serializer writes for empty lines (see docBlocks) turned back into empty paragraphs. */
 function blocks(tokens: Token[]): DocNode[] {
   const out: DocNode[] = [];
+  let gap = 0;
   for (const t of tokens) {
-    switch (t.type) {
-      case 'space': case 'def': break;
-      case 'paragraph': out.push(paragraph((t as Tokens.Paragraph).tokens)); break;
-      // A list item's loose text arrives as a block-level text token.
-      case 'text': out.push(paragraph((t as Tokens.Text).tokens ?? [{ type: 'text', raw: t.raw, text: (t as Tokens.Text).text } as Tokens.Text])); break;
-      case 'heading': { const h = t as Tokens.Heading; out.push({ type: 'heading', attrs: { level: h.depth }, content: inline(h.tokens) }); break; }
-      case 'code': { const c = t as Tokens.Code; out.push({ type: 'codeBlock', attrs: { language: c.lang || null }, ...(c.text ? { content: [{ type: 'text', text: c.text }] } : {}) }); break; }
-      case 'blockquote': out.push({ type: 'blockquote', content: orEmpty(blocks((t as Tokens.Blockquote).tokens)) }); break;
-      case 'hr': out.push({ type: 'horizontalRule' }); break;
-      case 'list': out.push(list(t as Tokens.List)); break;
-      default: out.push({ type: 'paragraph', content: text(t.raw.replace(/\n+$/, ''), []) });
+    if (t.type === 'space') { gap += newlines(t.raw); continue; }
+    if (t.type === 'def') continue;
+    const nodes = block(t);
+    if (out.length && nodes.length) {
+      const lines = out[out.length - 1].type === 'paragraph' && nodes[0].type === 'paragraph';
+      for (let i = gap - (lines ? 1 : 2); i > 0; i--) out.push({ type: 'paragraph' });
     }
+    out.push(...nodes);
+    gap = trailingNewlines(t.raw);
   }
   return out;
 }
@@ -137,7 +162,26 @@ function blockMd(node: DocNode): string {
   }
 }
 
-const docBlocks = (nodes: DocNode[] = []) => nodes.map(blockMd).join('\n\n');
+/**
+ * Blocks as Markdown, one editor line per Markdown line: two paragraphs (lines) are joined by a single line break, so
+ * Shift+Enter gives the line break the user typed, and an empty paragraph adds a blank line (two Shift+Enter make a
+ * paragraph break). Other blocks are set apart by a blank line, as Markdown needs after a list or quote. Empty lines
+ * at the start and end are dropped.
+ */
+function docBlocks(nodes: DocNode[] = []): string {
+  let out = '';
+  let prev: DocNode | null = null;
+  let empty = 0;
+  for (const node of nodes) {
+    const md = blockMd(node);
+    if (node.type === 'paragraph' && !md.trim()) { if (prev) empty++; continue; }
+    if (prev) out += '\n'.repeat((prev.type === 'paragraph' && node.type === 'paragraph' ? 1 : 2) + empty);
+    out += md;
+    prev = node;
+    empty = 0;
+  }
+  return out;
+}
 
 export function docToMarkdown(doc: DocNode): string {
   return docBlocks(doc.content).replace(/\s+$/, '');
@@ -152,13 +196,13 @@ export const FENCE = /^\s*```([\w+#.-]*)\s*$/;
  * What Enter does in the composer. Enter sends and Shift+Enter starts a new line, also in a list, where the new line is
  * the next item (`listItem`: split the item, or leave the list when the item is empty). `editor` leaves it to the
  * editor's own keymap; `codeLine` is a new line inside a code block; `codeBlock` turns a ``` paragraph into a code
- * block; `hardBreak` is a line break in the same paragraph.
+ * block; `newLine` splits the block, so the new line is a paragraph of its own where "# ", "> ", "- " and ``` work.
  */
 export function enterAction(keys: { shift?: boolean; mod?: boolean }, at: { codeBlock?: boolean; listItem?: boolean; fence?: boolean }):
-  'send' | 'hardBreak' | 'listItem' | 'editor' | 'codeLine' | 'codeBlock' {
+  'send' | 'newLine' | 'listItem' | 'editor' | 'codeLine' | 'codeBlock' {
   if (keys.mod) return 'send';
   if (at.codeBlock) return keys.shift ? 'codeLine' : 'editor';
   if (at.fence) return 'codeBlock';
-  if (keys.shift) return at.listItem ? 'listItem' : 'hardBreak';
+  if (keys.shift) return at.listItem ? 'listItem' : 'newLine';
   return 'send';
 }

@@ -76,6 +76,33 @@ test('checks that keep failing end in a partial result with the failure named, n
   assert.ok(t.result.issues.some((i: string) => /checks still fail after 1 round\(s\) of fixes: node check\.js/.test(i)), JSON.stringify(t.result.issues));
   const log = readFileSync(listRuns(t.id).at(-1)!.logPath, 'utf8');
   assert.equal((log.match(/# CHECKS FAILED/g) ?? []).length, 1, 'one fix round, then it stops');
+  // The user is told in the chat: a line per failed round (its Skip & force merge closed once the checks are over), then the outcome.
+  const msgs = (getDb().prepare('SELECT text, meta FROM messages WHERE project_id = ? ORDER BY id').all(p.id) as any[])
+    .map(m => ({ text: m.text as string, meta: m.meta ? JSON.parse(m.meta) : null })).filter(m => m.meta?.taskId === t.id);
+  const round = msgs.find(m => m.meta.checks);
+  assert.ok(round, JSON.stringify(msgs));
+  assert.match(round.text, /node check\.js failed \(round 1 of 1\)/);
+  assert.deepEqual(round.meta.checks, { open: false, forced: false });
+  assert.ok(msgs.some(m => /still fails after 1 round\(s\) of fixes/.test(m.text)));
+});
+
+test('Skip & force merge during the checks stops them and merges the work as it is, without a review', { timeout: 60_000 }, async () => {
+  const s = await slowCheck('forceme');
+  const st = await call('GET', `/api/projects/${s.p.id}`);
+  assert.deepEqual(st.verifying, [s.t.id]);
+  await call('POST', `/api/tasks/${s.t.id}/force-merge`);
+  const t = await finished(s.p.id, 'the force-merged task');
+  await orchestrator.idle();
+  assert.equal(t.status, 'done', t.error ?? '');
+  assert.ok(t.result.issues.some((i: string) => /Skip & force merge\): node check\.js, node second\.js/.test(i)), JSON.stringify(t.result.issues));
+  const after = await call('GET', `/api/projects/${s.p.id}`);
+  assert.ok(!after.tasks.some((x: any) => x.kind === 'review'), 'no review of a force-merged task');
+  assert.deepEqual(after.verifying, []);
+  await d.waitFor(() => existsSync(join(s.p.path, 'forceme.txt')), 15_000, 'forceme.txt merged into the folder');
+  await d.waitFor(() => !alive(s.pid), 5_000, "the check's process to end");
+  assert.ok(!existsSync(s.second), 'no further check is started');
+  assert.match(readFileSync(listRuns(t.id).at(-1)!.logPath, 'utf8'), /\[plexus\] checks: skipped by the user \(force merge\)/);
+  await assert.rejects(call('POST', `/api/tasks/${s.t.id}/force-merge`), /not running its checks/);
 });
 
 // A check that says it started (outside the worktree, with its process id) and then takes a minute.

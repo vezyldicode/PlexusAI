@@ -25,7 +25,7 @@ function rowToAccount(r: any): Account {
 export const runningByAccount = new Map<string, number>();
 
 export function listAccounts(): Account[] {
-  const rows = getDb().prepare('SELECT * FROM accounts ORDER BY provider, priority, id').all();
+  const rows = getDb().prepare('SELECT * FROM accounts ORDER BY priority, id').all();
   return rows.map(r => ({ ...rowToAccount(r), running: runningByAccount.get((r as any).id) ?? 0 }));
 }
 

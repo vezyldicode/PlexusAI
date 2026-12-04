@@ -1,5 +1,5 @@
-// Settings tabs for how Plexus runs: the project pipeline, quota checks, the scheduler, context sizes, the coordinator chat
-// and advanced options. Every row is a label with a tooltip and one control; a changed value carries a dot and goes back
+// Settings tabs for how Plexus runs: the project pipeline (with the commit setting), models, quota checks, the scheduler,
+// context sizes, the coordinator chat and system options. Every row is a label with a tooltip and one control; a changed value carries a dot and goes back
 // to its default from the row's right-click menu. Values save as they change.
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { Check, RotateCcw } from 'lucide-react';
@@ -38,13 +38,15 @@ interface Field<K extends string> {
   placeholder?: string;
   /** Shown instead of the number when the value is 0. */
   zero?: string;
+  /** Not shown, and left out of the tab reset; the saved value stays in use. */
+  hidden?: boolean;
 }
 interface Group<K extends string> { title: string; note?: string; fields: Field<K>[] }
 
 type CK = keyof AppConfig;
 type PK = keyof ProjectSettings | 'review';
 
-export type EngineTab = 'models' | 'quota' | 'scheduler' | 'context' | 'coordinator' | 'advanced';
+export type EngineTab = 'models' | 'quota' | 'scheduler' | 'context' | 'coordinator' | 'system';
 
 export const ENGINE_GROUPS: Record<EngineTab, { lead: string; groups: Group<CK>[] }> = {
   models: {
@@ -84,6 +86,10 @@ export const ENGINE_GROUPS: Record<EngineTab, { lead: string; groups: Group<CK>[
         { key: 'unknownResetBackoffMin', label: 'Rest when reset is unknown', kind: 'number', unit: 'min', tip: 'How long an account rests after hitting its limit when the CLI did not say when the limit resets' },
         { key: 'transientBackoffSec', label: 'Rest after an API error', kind: 'number', unit: 's', tip: 'How long an account rests after a temporary error such as an overloaded API or a dropped connection' },
       ] },
+      { title: 'Long runs', note: 'Which account a long run starts on, and when it waits for a reset', fields: [
+        { key: 'quotaReservePct', label: 'Keep for long runs', kind: 'slider', unit: '%', max: 50, tip: 'Single-agent, architect and planner tasks avoid accounts with less than this much of their 5-hour quota left: a run cut off midway restarts cold elsewhere' },
+        { key: 'quotaWaitResumeMin', label: 'Wait for a quota reset up to', kind: 'slider', unit: 'min', max: 120, step: 5, tip: 'A task stopped by its account\'s quota waits for that account when it resets within this time: its conversation is cached there' },
+      ] },
     ],
   },
   scheduler: {
@@ -98,7 +104,8 @@ export const ENGINE_GROUPS: Record<EngineTab, { lead: string; groups: Group<CK>[
         { key: 'idleTimeoutMaxMin', label: 'Silence timeout, longest', kind: 'slider', unit: 'min', max: 240, tip: 'An agent that prints nothing for this long is always stopped, even when its role allows a longer runtime' },
         { key: 'resumeFailWindowSec', label: 'Resume retry window', kind: 'number', unit: 's', tip: 'When continuing a previous conversation fails this soon after the start, the CLI has lost it: Plexus starts a new conversation in the same attempt' },
       ] },
-      { title: 'Pipeline', fields: [
+      { title: 'Checks and merges', fields: [
+        { key: 'checkTimeoutMin', label: 'Check timeout', kind: 'slider', unit: 'min', max: 60, tip: 'How long one check command (typecheck, tests) may run when Plexus verifies a task' },
         { key: 'gapBundleMax', label: 'Gaps for one agent', kind: 'slider', tip: 'After an evaluation, up to this many gaps go to a single agent. More become separate tasks for the team' },
         { key: 'mergeConflictTries', label: 'Conflict resolution tries', kind: 'slider', tip: 'How many times an integrator may try to resolve a merge conflict before the task is marked failed' },
         { key: 'mainHoldMin', label: 'Merge pause for coordinator edits', kind: 'slider', unit: 'min', max: 60, tip: 'While the coordinator edits the main checkout, merges wait until it commits, or at most this long' },
@@ -130,13 +137,6 @@ export const ENGINE_GROUPS: Record<EngineTab, { lead: string; groups: Group<CK>[
         { key: 'laneNotesChars', label: 'Notes from the previous agent', kind: 'number', unit: 'chars', step: 500, tip: 'Progress notes of the agent whose work a task continues, when it starts fresh' },
         { key: 'handoffFiles', label: 'Hand-off notes copied', kind: 'number', unit: 'files', tip: 'How many of the newest hand-off notes are copied into each task\'s workspace' },
       ] },
-      { title: 'Hand-over and quota', note: 'How work moves from the chat to an agent, and which account a long run starts on', fields: [
-        { key: 'forkCtxMaxK', label: 'Agents continue the chat up to', kind: 'slider', unit: 'k tokens', step: 10, max: 200, tip: 'A new agent continues a copy of the coordinator\'s conversation only while it is at most this large: every later call re-reads it. Larger, it starts fresh with the code the coordinator pointed at' },
-        { key: 'contextPackChars', label: 'Code read for an agent', kind: 'number', unit: 'chars', step: 1000, tip: 'Plexus reads the files and line ranges the coordinator listed into the agent\'s first prompt, up to this many characters' },
-        { key: 'checkTimeoutMin', label: 'Check timeout', kind: 'slider', unit: 'min', max: 60, tip: 'How long one check command (typecheck, tests) may run when Plexus verifies a task' },
-        { key: 'quotaReservePct', label: 'Keep for long runs', kind: 'slider', unit: '%', max: 50, tip: 'Single-agent, architect and planner tasks avoid accounts with less than this much of their 5-hour quota left: a run cut off midway restarts cold elsewhere' },
-        { key: 'quotaWaitResumeMin', label: 'Wait for a quota reset up to', kind: 'slider', unit: 'min', max: 120, step: 5, tip: 'A task stopped by its account\'s quota waits for that account when it resets within this time: its conversation is cached there' },
-      ] },
     ],
   },
   coordinator: {
@@ -152,10 +152,14 @@ export const ENGINE_GROUPS: Record<EngineTab, { lead: string; groups: Group<CK>[
         { key: 'digestEvents', label: 'Recent events', kind: 'number', unit: 'events', tip: 'Recent project events listed in the status the coordinator reads' },
         { key: 'digestDone', label: 'Recently finished tasks', kind: 'number', unit: 'tasks', tip: 'Finished tasks listed in the status the coordinator reads' },
       ] },
+      { title: 'Hand-over', note: 'How work moves from the chat to an agent', fields: [
+        { key: 'forkCtxMaxK', label: 'Agents continue the chat up to', kind: 'slider', unit: 'k tokens', step: 10, max: 200, tip: 'A new agent continues a copy of the coordinator\'s conversation only while it is at most this large: every later call re-reads it. Larger, it starts fresh with the code the coordinator pointed at' },
+        { key: 'contextPackChars', label: 'Code read for an agent', kind: 'number', unit: 'chars', step: 1000, tip: 'Plexus reads the files and line ranges the coordinator listed into the agent\'s first prompt, up to this many characters' },
+      ] },
     ],
   },
-  advanced: {
-    lead: 'Where the command line tools are, whether Plexus commits on your branches, and how it signs its commits.',
+  system: {
+    lead: 'Where the command line tools are, which model checks a Claude account, and how long model lists are kept.',
     groups: [
       { title: 'Command line tools', fields: [
         { key: 'claudeBin', label: 'Claude CLI path', kind: 'text', placeholder: 'Found on PATH', tip: 'Full path of the claude executable. Empty uses PLEXUS_CLAUDE_BIN, then the PATH' },
@@ -163,10 +167,10 @@ export const ENGINE_GROUPS: Record<EngineTab, { lead: string; groups: Group<CK>[
         { key: 'probeModel', label: 'Fallback probe model', kind: 'text', placeholder: 'haiku', tip: 'Model of the one tiny call used to check a Claude account when the free status check does not answer' },
         { key: 'modelCacheHours', label: 'Model list cache', kind: 'slider', unit: 'h', max: 72, tip: 'How long the list of models and efforts of an account is kept before it is read again' },
       ] },
-      { title: 'Git', fields: [
-        { key: 'autoCommit', label: 'Commit to my branches', kind: 'toggle', tip: 'Off: Plexus never commits on your branches. Finished work appears in the project folder as uncommitted changes and you commit it yourself. On: Plexus commits a snapshot of your uncommitted work before a run and commits every merge on the checked-out branch' },
-        { key: 'gitName', label: 'Commit author name', kind: 'text', placeholder: 'Plexus', tip: 'Name on the commits Plexus and its agents make (its internal merges, task branches, a commit you ask for in chat, and on your branch when "Commit to my branches" is on)' },
-        { key: 'gitEmail', label: 'Commit author email', kind: 'text', placeholder: 'plexus@localhost', tip: 'Email on the commits Plexus and its agents make. GitHub shows a commit as the account that owns this email: use the noreply email of a Plexus GitHub account (Settings → Emails, like 12345678+plexus-bot@users.noreply.github.com) to have its avatar on the commits and Plexus listed as a contributor' },
+      // Hidden for now: the values stay as saved. Remove `hidden: true` to show them again.
+      { title: 'Commit author', fields: [
+        { key: 'gitName', label: 'Commit author name', kind: 'text', hidden: true, placeholder: 'Plexus', tip: 'Name on the commits Plexus and its agents make (its internal merges, task branches, a commit you ask for in chat, and on your branch when "Commit to my branches" is on)' },
+        { key: 'gitEmail', label: 'Commit author email', kind: 'text', hidden: true, placeholder: 'plexus@localhost', tip: 'Email on the commits Plexus and its agents make. GitHub shows a commit as the account that owns this email: use the noreply email of a Plexus GitHub account (Settings → Emails, like 12345678+plexus-bot@users.noreply.github.com) to have its avatar on the commits and Plexus listed as a contributor' },
       ] },
     ],
   },
@@ -195,12 +199,14 @@ const PROJECT_GROUPS: Group<PK>[] = [
     { key: 'independentReviewWaitMin', label: 'Wait for another reviewer', kind: 'slider', unit: 'min', min: 0, max: 240, step: 1, tip: 'How long a review waits for an account other than the author\'s before the author\'s account reviews it' },
     { key: 'qaPhase', label: 'Separate QA pass', kind: 'toggle', tip: 'Run a QA task on the merged product before evaluation. The evaluator tests anyway, so this is extra' },
   ] },
-  { title: 'Accounts and context', fields: [
+  { title: 'Accounts', fields: [
     { key: 'quotaStrategy', label: 'Account choice', kind: 'seg', tip: 'Which free account takes the next task', options: [
       { value: 'spread', label: 'Least used first', tip: 'Spread work so every account keeps some quota' },
       { value: 'drain', label: 'Most used first', tip: 'Use one account up before moving to the next' },
-      { value: 'priority', label: 'By priority', tip: 'Follow the account priorities set under Accounts' },
+      { value: 'priority', label: 'By priority', tip: 'Follow the account order set under Accounts' },
     ] },
+  ] },
+  { title: 'Context', fields: [
     { key: 'resumeSessions', label: 'Continue the author\'s conversation', kind: 'toggle', tip: 'Fixes and retries continue the conversation of the agent that wrote the code, instead of re-reading the project' },
     { key: 'autocompactTokens', label: 'Compact context at', kind: 'slider', unit: 'k tokens', min: 0, max: 1000, step: 10, zero: 'CLI default', tip: 'An agent\'s conversation is summarized once it passes this size. Claude needs at least 100k; 0 keeps the CLI\'s own default' },
     { key: 'maxCompactions', label: 'Stop after compactions', kind: 'slider', min: 0, max: 10, zero: 'No limit', tip: 'When the context of an agent has been compacted this many times in one run, the work is larger than one session: Plexus stops it, has it commit and report what is left. Claude only' },
@@ -220,8 +226,13 @@ const PROJECT_GROUPS: Group<PK>[] = [
   ] },
 ];
 
+/** A global app setting shown last in the Pipeline tab; it is not a project setting and has no scope. */
+const GIT_GROUP: Group<CK> = { title: 'Git', fields: [
+  { key: 'autoCommit', label: 'Commit to my branches', kind: 'toggle', tip: 'Applies to every project. Off: Plexus never commits on your branches. Finished work appears in the project folder as uncommitted changes and you commit it yourself. On: Plexus commits a snapshot of your uncommitted work before a run and commits every merge on the checked-out branch' },
+] };
+
 /** Keys each tab owns, for "reset to default" on the whole tab. */
-export const engineKeys = (tab: EngineTab): CK[] => ENGINE_GROUPS[tab].groups.flatMap(g => g.fields.map(f => f.key));
+export const engineKeys = (tab: EngineTab): CK[] => ENGINE_GROUPS[tab].groups.flatMap(g => g.fields.filter(f => !f.hidden).map(f => f.key));
 const PROJECT_KEYS: (keyof ProjectSettings)[] = ['pipeline', 'maxParallel', 'maxTasks', 'maxAttempts', 'maxEvalRounds', 'reviewPolicy', 'reviewEnabled', 'reviewMinLines',
   'maxReviewCycles', 'independentReviewWaitMin', 'qaPhase', 'quotaStrategy', 'resumeSessions', 'autocompactTokens', 'maxCompactions', 'decisionsCompactAt', 'verifyRounds', 'checkCommands', 'ignoredFiles', 'ignoredFilesPaths'];
 
@@ -438,10 +449,10 @@ export function EngineSettings({ tab, title, store }: { tab: EngineTab; title: s
       <div className="settings-head"><h2>{title}</h2><SaveMarkSlot s={store.saved} /></div>
       <p className="lead">{spec.lead}</p>
       {tab === 'models' && <div className="row cfg-refresh"><button data-tip="Ask the CLIs for their models now, for example after a new release" onClick={() => void refreshModels()}>Refresh model list</button></div>}
-      {!v ? <div className="sub cfg-loading">Loading</div> : spec.groups.map(g => (
+      {!v ? <div className="sub cfg-loading">Loading</div> : spec.groups.filter(g => g.fields.some(f => !f.hidden)).map(g => (
         <GroupBlock key={g.title} g={g}>
           {tab === 'context' && g.title === 'Prompt size' && <PromptPreset store={store} />}
-          {g.fields.map(f => (
+          {g.fields.filter(f => !f.hidden).map(f => (
             <Row key={f.key} f={f} value={v.config[f.key]} def={v.defaults[f.key]} bounds={v.bounds[f.key]}
               onValue={x => store.set({ [f.key]: x })} onReset={() => store.resetKeys([f.key])} />
           ))}
@@ -496,7 +507,7 @@ export function ProjectSettingsPanel({ project, reloadProject, store, scope, onS
 
   return (
     <section className="cfg">
-      <div className="settings-head"><h2>Project</h2><SaveMarkSlot s={scopeProject ? saved : store.saved} /></div>
+      <div className="settings-head"><h2>Pipeline</h2><SaveMarkSlot s={scopeProject ? (saved === 'saving' || store.saved === 'saving' ? 'saving' : saved === 'saved' || store.saved === 'saved' ? 'saved' : 'idle') : store.saved} /></div>
       <p className="lead">How a project is built, reviewed and spread over accounts. Change the open project, or the values new projects start with.</p>
       <div className="seg cfg-scope" role="radiogroup" aria-label="Applies to">
         <button role="radio" aria-checked={scopeProject} disabled={!project} onClick={() => onScope('project')}
@@ -513,11 +524,19 @@ export function ProjectSettingsPanel({ project, reloadProject, store, scope, onS
           ))}
         </GroupBlock>
       ))}
+      {v && (
+        <GroupBlock g={GIT_GROUP}>
+          {GIT_GROUP.fields.map(f => (
+            <Row key={f.key} f={f} value={v.config[f.key]} def={v.defaults[f.key]}
+              onValue={x => store.set({ [f.key]: x })} onReset={() => store.resetKeys([f.key])} />
+          ))}
+        </GroupBlock>
+      )}
     </section>
   );
 }
 
-/** Reset every field of the Project tab (open project → new-project defaults; new-project defaults → built-in). */
+/** Reset every field of the Pipeline tab (open project → new-project defaults; new-project defaults → built-in), and the Git row. */
 export function resetProjectTab(scope: Scope, project: Project | null, store: ConfigStore, reloadProject: () => void, onError: (e: string) => void) {
   const v = store.view;
   if (!v) return;
