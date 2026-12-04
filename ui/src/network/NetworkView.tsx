@@ -2,10 +2,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, CircleCheck, Eye, EyeOff, Maximize2, MessageSquare, MessageSquarePlus, Minus, Plus, ShieldCheck, Target } from 'lucide-react';
 import { api, markRequestDone, timeAgo, verifyRequest } from '../api.ts';
 import type { LogLine, ProjectDetail } from '../store.ts';
-import type { Account, ChatSession, Provider, Request, Role, Task } from '../types.ts';
+import type { Account, ChatSession, Request, Task } from '../types.ts';
+import { AgentPicker } from '../components/ChatPanel.tsx';
 import { Dot, Ic, label, Tokens } from '../ui.tsx';
 import { COORD_H, COORD_W, COORDINATOR, layout, NODE_H, NODE_W, originOf, type NodeBox } from './layout.ts';
-import { EffortSelect, ModelDatalist, shownModel, useModels } from '../models.tsx';
+import { shownModel, useModels } from '../models.tsx';
 import { modelLabel } from '../settings.tsx';
 import { requestDrop } from './drop.ts';
 import { CharterPanel } from './CharterPanel.tsx';
@@ -76,17 +77,7 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
       api('PATCH', `/api/tasks/${dragged}`, { requestId: destination }).then(reload).catch(err => onError(err.message));
     },
   });
-  const [roles, setRoles] = useState<Role[]>([]);
-  useEffect(() => { api<Role[]>('GET', '/api/roles').then(setRoles).catch(() => {}); }, []);
-  const roleOf = (t: Task) => roles.find(r => r.name === t.role);
   const accountOf = (t: Task) => accounts.find(a => a.id === (t.accountId ?? t.lastAccountId));
-  // Not started yet: the role's first preferred provider that has a usable account, else any enabled account's provider.
-  const providerOf = (t: Task): Provider => {
-    const a = accountOf(t);
-    if (a) return a.provider;
-    const usable = new Set(accounts.filter(x => x.enabled).map(x => x.provider));
-    return roleOf(t)?.providers.find(p => usable.has(p)) ?? accounts.find(x => x.enabled)?.provider ?? roleOf(t)?.providers[0] ?? 'claude';
-  };
   const catalog = useModels();
   // What the daemon says the task runs with (its override, the coordinator's for single-agent work, the role's, or what the CLI reported).
   const modelOf = (t: Task) => { const info = detail.models?.[t.id]; const m = shownModel(info).model; return m ? modelLabel(catalog, info!.provider, m) : ''; };
@@ -151,21 +142,7 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
 
   // ---- hover card & model popover
   const [hover, setHover] = useState<NodeBox | null>(null);
-  const [edit, setEdit] = useState<{ n: NodeBox; provider: Provider; model: string; effort: string } | null>(null);
-  const editFor = (n: NodeBox, provider: Provider) => ({ n, provider, model: n.task.models?.[provider] ?? '', effort: n.task.efforts?.[provider] ?? '' });
-  /** What an empty field means: what the task resolves to on its own provider, else the role's setting. */
-  const inheritedOf = (e: { n: NodeBox; provider: Provider }): { model?: string; effort?: string } => {
-    const info = detail.models?.[e.n.task.id], role = roleOf(e.n.task);
-    if (info?.provider !== e.provider) return { model: role?.models[e.provider], effort: role?.efforts?.[e.provider] };
-    return { model: (info.modelFrom !== 'task' && info.model) || undefined, effort: (info.effortFrom !== 'task' && info.effort) || undefined };
-  };
-  const saveModel = () => {
-    if (!edit) return;
-    const t = edit.n.task;
-    const models = { ...t.models, [edit.provider]: edit.model.trim() || undefined };
-    const efforts = { ...t.efforts, [edit.provider]: edit.effort || undefined };
-    api('PATCH', `/api/tasks/${t.id}`, { models, efforts }).then(() => { setEdit(null); reload(); }).catch(e => onError(e.message));
-  };
+  const [edit, setEdit] = useState<NodeBox | null>(null);
   const screen = (x: number, y: number) => ({ left: view.x + x * view.k, top: view.y + y * view.k });
   // The hover card is measured once rendered, then put on the side of the node with the most room.
   const card = useRef<HTMLDivElement>(null);
@@ -186,7 +163,7 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
   return (
     <div className="net" ref={box}
       onPointerDown={e => {
-        if ((e.target as HTMLElement).closest('.node, .lane-title, .lane-charter, .net-tools, .popover')) return;
+        if ((e.target as HTMLElement).closest('.node, .lane-title, .lane-charter, .net-tools, .node-picker')) return;
         setSessionMenu(null);
         drag.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -263,7 +240,6 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
 
         {g.nodes.map(n => {
           const t = n.task;
-          const acct = accountOf(t);
           const model = modelOf(t);
           const from = originOf(t);
           return (
@@ -282,11 +258,11 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
               {from === 'coordinator' ? (
                 <div className="node-meta"><span className="node-acct mono">{t.paths.length === 1 ? t.paths[0] : `${t.paths.length} files`}</span><span className="node-acct">{timeAgo(t.updatedAt)}</span></div>
               ) : <div className="node-meta">
-                <span className="node-acct">{acct?.label ?? (t.status === 'pending' ? 'queued' : '—')}</span>
-                <button className="chip" title="Model and effort for this task (applies from the next attempt)"
-                  onClick={e => { e.stopPropagation(); setHover(null); setEdit(editFor(n, providerOf(t))); }}>
+                <span className={`node-model mono ${detail.models?.[t.id] ? '' : 'off'}`} role="button" tabIndex={detail.models?.[t.id] ? 0 : -1} title="Account, model and effort for this task"
+                  onClick={e => { e.stopPropagation(); if (!detail.models?.[t.id]) return; setHover(null); setEdit(e0 => e0?.id === n.id ? null : n); }}
+                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); if (!detail.models?.[t.id]) return; setHover(null); setEdit(e0 => e0?.id === n.id ? null : n); } }}>
                   {model || 'default'}{effortOf(t) ? ` · ${effortOf(t)}` : ''}
-                </button>
+                </span>
               </div>}
             </div>
           );
@@ -331,25 +307,15 @@ export function NetworkView({ detail, requests, sessions, onSession, createSessi
         );
       })()}
 
-      {edit && (
-        <div className="popover" style={screen(edit.n.x, edit.n.y + NODE_H + 8)} onKeyDown={e => { if (e.key === 'Escape') setEdit(null); if (e.key === 'Enter') saveModel(); }}>
-          <div className="pop-title">Model and effort for T{edit.n.task.seq}</div>
-          <div className="pop-row">
-            <select value={edit.provider} onChange={e => setEdit(editFor(edit.n, e.target.value as Provider))}>
-              <option value="claude">Claude</option><option value="codex">Codex</option><option value="mock">Mock</option>
-            </select>
-            <input autoFocus list="model-hints" value={edit.model} placeholder={inheritedOf(edit).model || 'CLI default'} onChange={e => setEdit({ ...edit, model: e.target.value })} />
-            <ModelDatalist id="model-hints" provider={edit.provider} catalog={catalog} />
+      {edit && detail.models?.[edit.task.id] && (() => {
+        const p = screen(edit.x, edit.y + NODE_H + 8);
+        const w = box.current?.clientWidth ?? 1200;
+        return (
+          <div className="node-picker" style={{ left: Math.max(8, Math.min(p.left, w - 336)), top: p.top }}>
+            <AgentPicker task={edit.task} info={detail.models![edit.task.id]} accounts={accounts} catalog={catalog} onError={onError} reload={reload} onClose={() => setEdit(null)} />
           </div>
-          <div className="pop-row">
-            <EffortSelect catalog={catalog} provider={edit.provider} model={edit.model.trim() || inheritedOf(edit).model} value={edit.effort}
-              fallbackLabel={inheritedOf(edit).effort ? `Effort: ${inheritedOf(edit).effort} (default)` : undefined}
-              onChange={v => setEdit({ ...edit, effort: v })} />
-          </div>
-          <div className="pop-note">{edit.n.task.status === 'running' ? 'Applies from the next attempt' : 'Empty uses the rating of the task or its role'}</div>
-          <div className="pop-actions"><button onClick={() => setEdit(null)}>Cancel</button><button className="primary" onClick={saveModel}>Save</button></div>
-        </div>
-      )}
+        );
+      })()}
 
       <div className="net-tools">
         {g.hiddenLanes > 0 && !showFinished && <span className="tool-note num">{g.hiddenLanes} finished hidden</span>}

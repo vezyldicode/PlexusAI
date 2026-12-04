@@ -9,6 +9,10 @@ import { ContextMenu, Dot, Ic, Meter, type MenuItem } from './ui.tsx';
 import { effortsFor, modelOptions, useModels } from './models.tsx';
 import { effortKey, modelKey, type AppConfig } from '../../src/shared/config.ts';
 import { accountItems } from './components/Sidebar.tsx';
+import { ChoiceList } from './components/ChoiceList.tsx';
+import { EffortSlider } from './components/EffortSlider.tsx';
+import { effortNotches } from './components/picker-logic.ts';
+import { modelChoices } from './components/model-choices.ts';
 import { USER_COLORS, readUserColor, saveUserColor, readTheme, saveTheme } from './appearance.ts';
 import { EngineSettings, ProjectSettingsPanel, TooltipLayer, engineKeys, resetProjectTab, useConfig, type EngineTab } from './engine-settings.tsx';
 
@@ -326,50 +330,55 @@ export function modelLabel(catalog: ModelCatalog, p: Provider, model: string | u
 }
 
 /** Model and effort for one provider, as choices you click instead of fields you type into. */
-export function ModelEffort({ provider, model, effort, catalog, onModel, onEffort, inherited, className = '' }: {
+export function ModelEffort({ provider, model, effort, catalog, onModel, onEffort, inherited, disabled, className = '' }: {
   provider: Provider; model: string | undefined; effort: string | undefined; catalog: ModelCatalog;
   onModel: (m: string | undefined) => void; onEffort: (e: string | undefined) => void;
   /** What Default means here when it comes from somewhere else (the coordinator role). */
   inherited?: { model?: string; effort?: string };
+  /** Read-only (another provider's settings in an existing chat): the controls show values but save nothing. */
+  disabled?: boolean;
   className?: string;
 }) {
   const options = modelOptions(catalog, provider);
-  const known = !model || options.some(o => o.id.toLowerCase() === model.toLowerCase());
-  const [other, setOther] = useState(!known);
+  const defaultModel = inherited?.model || catalog[provider]?.find(m => m.isDefault)?.id;
+  const { choices, selected } = modelChoices(options, defaultModel, model);
+  const [other, setOther] = useState(false);
   const { efforts, known: knownModel, defaultEffort: cliEffort } = effortsFor(catalog, provider, model || inherited?.model);
   const defaultEffort = inherited?.effort ?? cliEffort;
-  const unsupported = !!effort && knownModel && !efforts.includes(effort);
+  const scale = effortNotches(efforts, defaultEffort, effort, knownModel);
+  const ignored = knownModel && effort && !efforts.includes(effort) ? effort : null;
   return (
     <div className={`me ${className}`}>
       <div className="me-row">
         <span className="me-label">Model</span>
-        <div className="seg" role="radiogroup" aria-label="Model">
-          <button role="radio" aria-checked={!model && !other} onClick={() => { setOther(false); onModel(undefined); }}>Default{inherited?.model ? ` (${modelLabel(catalog, provider, inherited.model)})` : ''}</button>
-          {options.map(o => (
-            <button key={o.id} role="radio" aria-checked={!other && model?.toLowerCase() === o.id.toLowerCase()} title={o.note ?? o.id}
-              onClick={() => { setOther(false); onModel(o.id); }}>{o.label}</button>
-          ))}
-          <button role="radio" aria-checked={other} onClick={() => setOther(true)}>Other</button>
-        </div>
+        <ChoiceList label="Model" choices={[...choices, { label: 'Enter model id…' }]} selected={other ? choices.length : selected}
+          onChoose={i => { setOther(i === choices.length); if (i < choices.length) onModel(choices[i].value); }} />
       </div>
       {other && (
         <div className="me-row">
           <span className="me-label" />
-          <input className="me-input mono" autoFocus={known} defaultValue={known ? '' : model} placeholder="Model id, as the CLI takes it" aria-label="Model id"
-            onBlur={e => onModel(e.currentTarget.value.trim() || undefined)}
+          <input className="me-input mono" autoFocus defaultValue={model && !options.some(o => o.id.toLowerCase() === model.toLowerCase()) ? model : ''} placeholder="Model id, as the CLI takes it" aria-label="Model id"
+            onBlur={e => {
+              const value = e.currentTarget.value.trim();
+              if (value !== e.currentTarget.defaultValue) onModel(value.toLowerCase() === defaultModel?.toLowerCase() ? undefined : value || undefined);
+              setOther(false);
+            }}
             onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }} />
         </div>
       )}
       <div className="me-row">
         <span className="me-label">Effort</span>
-        {efforts.length || effort ? (
-          <div className="seg" role="radiogroup" aria-label="Reasoning effort">
-            <button role="radio" aria-checked={!effort} onClick={() => onEffort(undefined)}>Default{defaultEffort ? ` (${defaultEffort})` : ''}</button>
-            {efforts.map(e => <button key={e} role="radio" aria-checked={effort === e} onClick={() => onEffort(e)}>{e}</button>)}
-            {effort && !efforts.includes(effort) && <button role="radio" aria-checked className={unsupported ? 'warn' : ''} title={unsupported ? 'This model does not take this effort; it will be ignored' : undefined}>{effort}</button>}
-          </div>
-        ) : <span className="sub">{knownModel ? 'This model has no effort setting' : 'No effort information yet'}</span>}
+        {scale ? <EffortSlider key={scale.notches.map(x => x.value).join()} notches={scale.notches} index={scale.index}
+          stored={effort} unsupported={scale.unsupported} disabled={disabled} onEffort={onEffort} />
+          : <span className="sub">{knownModel ? 'This model has no effort setting' : 'No effort information yet'}</span>}
       </div>
+      {ignored && (
+        <div className="me-row">
+          <span className="me-label" />
+          <span className="me-warn">Saved effort {ignored} is ignored by this model
+            <button type="button" className="ghost" disabled={disabled} onClick={() => onEffort(undefined)}>Clear</button></span>
+        </div>
+      )}
     </div>
   );
 }
