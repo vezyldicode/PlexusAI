@@ -758,6 +758,17 @@ function CoordinatorRecord({ task }: { task: Task }) {
   );
 }
 
+/**
+ * When this page first saw each task running. Module-level, so it outlives the task view: switching chat or project
+ * unmounts AgentChat, and a timer started at mount would count from 0 again.
+ */
+const runningSeen = new Map<string, number>();
+function seenRunning(id: string): number {
+  let at = runningSeen.get(id);
+  if (at === undefined) { at = Date.now(); runningSeen.set(id, at); }
+  return at;
+}
+
 function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onError, reload }: { task: Task; info: TaskModelInfo | undefined; accounts: Account[]; logTick: number; s: Plexus; tasks: Task[]; onActivate: (id: string) => void; onError: (e: string) => void; reload: () => void }) {
   const [runs, setRuns] = useState<RunTurns[] | null>(null);
   const [text, setText] = useDraft(`task:${task.id}`);
@@ -770,7 +781,7 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
   const catalog = useModels();
   const isRunning = task.status === 'running';
   const last = useRef(0);
-  const mountedAt = useRef(Date.now());
+  useEffect(() => { if (!isRunning) runningSeen.delete(task.id); }, [task.id, isRunning]);
 
   useEffect(() => {
     // While the agent streams, refresh at most every 1.5 s; otherwise load once.
@@ -883,7 +894,7 @@ function AgentChat({ task, info, accounts, logTick, s, tasks, onActivate, onErro
           <div className="task-now" aria-live="polite">
             <div className="typing live"><span /><span /><span /></div>
             <span className="task-now-text">{activityText(s.steps[task.id]?.text, s.lastLine[task.id])}</span>
-            <Elapsed since={s.steps[task.id]?.since ?? mountedAt.current} />
+            <Elapsed since={s.steps[task.id]?.since ?? (lastRun && !lastRun.endedAt ? Date.parse(lastRun.startedAt) : seenRunning(task.id))} />
           </div>
         )}
         <JumpToEnd follow={follow} />
